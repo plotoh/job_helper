@@ -70,6 +70,11 @@
     let currentOrder = 'desc';
     let currentStatus = 'all';
 
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+    const safeUrl = u => /^https?:\/\//i.test(String(u || '')) ? esc(u) : '#';
+
     function loadVacancies() {
         const params = new URLSearchParams({
             page: currentPage,
@@ -87,13 +92,13 @@
                 } else {
                     tbody.innerHTML = data.items.map(v => `
                         <tr>
-                            <td>${v.hh_id}</td>
-                            <td><a href="${v.url}" target="_blank">${v.title}</a></td>
+                            <td>${esc(v.hh_id)}</td>
+                            <td><a href="${safeUrl(v.url)}" target="_blank" rel="noopener noreferrer">${esc(v.title)}</a></td>
                             <td>${v.score || 0}</td>
                             <td>${v.used_count}</td>
                             <td class="${v.is_actual ? 'status-active' : 'status-inactive'}">${v.is_actual ? '✅ Актуальна' : '❌ Неактуальна'}</td>
                             <td>${v.created_at ? new Date(v.created_at).toLocaleDateString() : '-'}</td>
-                            <td><a href="${v.url}" target="_blank">🔗</a></td>
+                            <td><a href="${safeUrl(v.url)}" target="_blank" rel="noopener noreferrer">🔗</a></td>
                         </tr>
                     `).join('');
                 }

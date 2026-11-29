@@ -8,8 +8,6 @@ services:
       POSTGRES_DB: hhparser
     volumes:
       - pgdata:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U user -d hhparser"]
@@ -53,10 +51,10 @@ services:
       PAUSE_MAX_MINUTES: 60
       DAILY_LIMIT_MIN: 97
       DAILY_LIMIT_MAX: 156
-      LOG_LEVEL: DEBUG
+      LOG_LEVEL: INFO
     volumes:
       - ./cookies:/app/cookies
-      - ./logs:/app/logs
+      - ../hhparser-logs:/app/logs
 #      - ./message_template.txt:/app/message_template.txt
 
   web:
@@ -65,7 +63,7 @@ services:
       dockerfile: Dockerfile.web
     container_name: hhparser_web
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     restart: unless-stopped
     depends_on:
       - postgres
@@ -76,7 +74,7 @@ services:
       - DB_USER=user
       - DB_PASSWORD=pass
     volumes:
-      - ./logs:/app/logs  # для доступа к логам (опционально)
+      - ../hhparser-logs:/app/logs  # общий каталог логов с worker
 
 #  bot:
 #    dns:

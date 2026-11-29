@@ -1,0 +1,27 @@
+# git / IDE
+.git
+.gitignore
+.idea/
+.vscode/
+
+# python
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# секреты и рабочие данные
+.env
+.env.*
+cookies/
+cookies.txt
+logs/
+*.log
+
+# не нужно внутри образа
+Readme.md
+tests/
+scripts/
+Dockerfile.*
+docker-compose.yaml

@@ -235,10 +235,10 @@
                     const pauseInfo = acc.pause_until ? `до ${new Date(acc.pause_until).toLocaleString()}` : '';
                     tr.innerHTML = `
                         <td><a href="/accounts/${acc.id}">${acc.id}</a></td>
-                        <td>${acc.username}</td>
-                        <td>${acc.resume_id}</td>
+                        <td>${escapeHtml(acc.username)}</td>
+                        <td>${escapeHtml(acc.resume_id)}</td>
                         <td>${acc.done} / ${acc.limit}</td>
-                        <td class="${statusClass}">${acc.status} ${pauseInfo}</td>
+                        <td class="${escapeHtml(statusClass)}">${escapeHtml(acc.status)} ${pauseInfo}</td>
                         <td>
     <button class="btn-pause" onclick="setPause(${acc.id})">⏸ Пауза</button>
     <button class="btn-resume" onclick="resume(${acc.id})">▶ Обычный режим</button>

@@ -17,6 +17,7 @@ from app.scheduler.parsing_scheduler import ParsingScheduler
 from app.utils.settings_utils import get_setting, set_setting, effective_settings
 from app.utils.time_utils import msk_now, MSK_TZ, msk_today
 from app.utils.proxy_utils import build_proxy_dict
+from app.utils.log_retention import prune_logs
 
 
 def setup_logging():
@@ -203,6 +204,7 @@ class Worker:
                     await self._interruptible_sleep(sleep_seconds)
 
                 logger.info("Generating daily limits and pauses for all accounts")
+                await asyncio.to_thread(prune_logs)
                 async with AsyncSessionLocal() as session:
                     accounts = await AccountRepository(session).list_all(only_enabled=True)
                     today = now.date()
@@ -282,6 +284,7 @@ class Worker:
 
 async def main():
     setup_logging()
+    prune_logs()
     worker = Worker()
     loop = asyncio.get_running_loop()
 

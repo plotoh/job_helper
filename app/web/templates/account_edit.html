@@ -31,6 +31,10 @@
 </div>
 
 <script>
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+
     document.getElementById('settings-form').addEventListener('submit', async function(e) {
         e.preventDefault();
         const resume_id = document.getElementById('resume_id').value;
@@ -47,10 +51,10 @@
             if (response.ok) {
                 msgDiv.innerHTML = `<div class="message success">✅ Настройки сохранены</div>`;
             } else {
-                msgDiv.innerHTML = `<div class="message error">❌ Ошибка: ${data.detail || 'Неизвестная ошибка'}</div>`;
+                msgDiv.innerHTML = `<div class="message error">❌ Ошибка: ${esc(data.detail || 'Неизвестная ошибка')}</div>`;
             }
         } catch (err) {
-            msgDiv.innerHTML = `<div class="message error">❌ Ошибка сети: ${err}</div>`;
+            msgDiv.innerHTML = `<div class="message error">❌ Ошибка сети: ${esc(err)}</div>`;
         }
     });
 </script>
