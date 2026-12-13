@@ -28,6 +28,17 @@ LOG_RESPONSES_MAX_AGE_DAYS=90
 LOG_MAX_TOTAL_BYTES=1073741824
 ```
 
+## Статус outcome_unknown
+
+- Терминален **для конкретного аккаунта**: повторно этому аккаунту вакансия
+  не предлагается (`response_status` входит в терминальные статусы).
+- Увеличивает `done_count` (дневная квота потрачена — действие, скорее всего,
+  совершено), но **не увеличивает `used_count`**: вакансия остаётся доступной
+  другим аккаунтам.
+- В статистике и метриках считается отдельно (`unknown_today`,
+  `hhparser_responses_today{outcome="unknown"}`) и **не входит в «ошибки»**.
+- Разбор: `logs/responses/responses_<дата>.txt` + ручная проверка отклика на hh.ru.
+
 ## Логи
 
 - `LOG_LEVEL=INFO` в проде (по умолчанию в `Settings` тоже `INFO`).
@@ -65,6 +76,17 @@ python -m scripts.ops_report
 python -m scripts.check_alerts
 ```
 
+В Docker скрипты лежат внутри worker-образа, запуск — через профиль `ops`
+(БД доступна по сети compose, хостовый запуск с `DB_HOST=postgres` не работает):
+
+```bash
+docker compose --profile ops run --rm ops
+docker compose --profile ops run --rm ops python -m scripts.ops_report
+```
+
+`docker compose run` пробрасывает exit code контейнера, поэтому связка
+годится и для планировщиков.
+
 Пороги (env):
 
 | Переменная | По умолчанию | Условие |
@@ -76,7 +98,7 @@ python -m scripts.check_alerts
 ### Как доставлять
 
 1. **Task Scheduler (Windows)**: раз в 15–30 минут запускать
-   `python -m scripts.check_alerts`; при `exit 1` — любое действие
+   `docker compose --profile ops run --rm ops`; при `exit 1` — любое действие
    (уведомление, запись в файл, `curl` на healthchecks.io).
 2. **healthchecks.io / uptime-робот**: пинговать `/metrics` и проверять
    `hhparser_last_parsing_age_seconds`; отдельный чек — `/healthz`.

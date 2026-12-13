@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     HEARTBEAT_FILE: str = "logs/heartbeat"
     HEARTBEAT_MAX_AGE: int = 120
 
-    BOT_ENABLED: bool = False  # по умолчанию включён
+    BOT_ENABLED: bool = False  # телеграм-бот — легаси, по умолчанию выключен
 
     @computed_field
     @property

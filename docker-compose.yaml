@@ -121,25 +121,50 @@ services:
 #      - 1.1.1.1
 #    build:
 #      context: .
-#      dockerfile: Dockerfile.web.bot
+#      dockerfile: Dockerfile.bot
 #    container_name: hhparser_bot
 #    command: python -m app.bot.bot
 #    restart: unless-stopped
 #    depends_on:
 #      postgres:
 #        condition: service_healthy
+#      migrate:
+#        condition: service_completed_successfully
 #    env_file: .env
 #    environment:
-#      BOT_ENABLED: ${BOT_ENABLED:-true}
+#      BOT_ENABLED: ${BOT_ENABLED:-false}
 #      TZ: Europe/Moscow
 #      DB_HOST: postgres
 #      DB_PORT: 5432
-#      DB_NAME: hhparser
-#      DB_USER: user
-#      DB_PASSWORD: pass
 #      LOG_LEVEL: INFO
 #    volumes:
 #      - ./cookies:/app/cookies
+
+  # Эксплуатационные скрипты внутри worker-образа (scripts/check_alerts.py,
+  # scripts/ops_report.py): профиль выключен по умолчанию, запуск вручную:
+  #   docker compose --profile ops run --rm ops
+  #   docker compose --profile ops run --rm ops python -m scripts.ops_report
+  ops:
+    profiles: ["ops"]
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: hhparser_ops
+    command: ["python", "-m", "scripts.check_alerts"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      LOGS_DIR: /app/logs
+      LOG_LEVEL: INFO
+    volumes:
+      - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs
 
 volumes:
   pgdata:

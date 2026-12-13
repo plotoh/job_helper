@@ -22,6 +22,10 @@ logs/
 # не нужно внутри образа
 Readme.md
 tests/
-scripts/
+# в worker-образ копируются только check_alerts/ops_report/check_tz_mix.sql
+scripts/test_*.py
+scripts/debug_*.py
+scripts/debug_*.html
+scripts/tasks.py
 Dockerfile.*
 docker-compose.yaml

@@ -74,7 +74,7 @@ DB_HOST=postgres
 DB_PORT=5432
 DB_NAME=hhparser
 DB_USER=user
-DB_PASSWORD=pass
+DB_PASSWORD=change-me
 
 # Telegram (если нужен бот)
 TELEGRAM_BOT_TOKEN=ваш_токен
@@ -121,6 +121,16 @@ docker-compose up -d --build
 ```bash
 python -m app.db.migrate   # схема/обновления
 python -m app.scheduler.worker
+```
+
+Локальная разработка (линтеры/тесты без Docker, версии зафиксированы в `requirements-dev.txt`):
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\pre-commit install
+.venv\Scripts\python.exe -m ruff check .
+.venv\Scripts\python.exe -m mypy app
+.venv\Scripts\python.exe -m pytest -q
 ```
 
 Telegram-бот — легаси: он не входит в `requirements.txt`, собирается
@@ -176,13 +186,15 @@ hhparser/
 ```
 
 > Логи вынесены за пределы репозитория: рабочие — в `../hhparser-logs`,
-> архив откликов старше 21 дня — в `../job_helper_responses_logs/<YYYY-MM-DD>/`.
+> архив откликов старше `LOG_RESPONSES_MAX_AGE_DAYS` (по умолчанию 90 дней) —
+> в `../job_helper_responses_logs/<YYYY-MM-DD>/`.
 > Каталог логов задаётся `LOGS_DIR`, лимиты ретеншена — `LOG_MAX_AGE_DAYS`
 > и `LOG_MAX_TOTAL_BYTES`. `responses/` не удаляется никогда: только архивируется.
 >
 > Статус `outcome_unknown` означает «отклик отправлен, но маркер успеха не найден».
-> Вакансия повторно не предлагается, но и успехом не считается — такие случаи
-> видно в статистике и отчёте бота.
+> Для этого аккаунта он терминален (повторно не предлагается), но `used_count`
+> вакансии не увеличивается — другой аккаунт её ещё может взять. Успехом не
+> считается: в статистике, метриках и отчёте бота он идёт отдельной строкой.
 
 ---
 

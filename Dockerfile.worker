@@ -32,9 +32,22 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 RUN playwright install chromium
 
-COPY app/ ./app/
+# Только нужные воркеру пакеты: app/bot (легаси) и app/web в образ не попадают.
+COPY app/__init__.py ./app/__init__.py
+COPY app/config.py ./app/config.py
+COPY app/message_template.txt ./app/
+COPY app/db/ ./app/db/
+COPY app/hh_client/ ./app/hh_client/
+COPY app/scheduler/ ./app/scheduler/
+COPY app/scoring/ ./app/scoring/
+COPY app/utils/ ./app/utils/
 COPY alembic.ini ./
 COPY migrations/ ./migrations/
 COPY app/message_template.txt .
+# Эксплуатационные скрипты для профиля ops (check_alerts/ops_report внутри образа).
+COPY scripts/__init__.py ./scripts/__init__.py
+COPY scripts/check_alerts.py ./scripts/check_alerts.py
+COPY scripts/ops_report.py ./scripts/ops_report.py
+COPY scripts/check_tz_mix.sql ./scripts/check_tz_mix.sql
 
 CMD ["python", "-m", "app.scheduler.worker"]

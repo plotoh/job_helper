@@ -63,6 +63,25 @@ FROM account_vacancy WHERE response_date IS NOT NULL;
 > запуска приложения в UTC-режиме нельзя: новые строки уже UTC. Откат —
 > только из дампа.
 
+## Как migrate классифицирует существующую схему
+
+`app/db/migrate.py` перед миграциями осматривает таблицы, колонки и индексы
+и выбирает сценарий (проверяются не только таблицы):
+
+| Ситуация | Действие |
+|---|---|
+| БД пустая | `upgrade head` с нуля |
+| Есть `alembic_version` | `upgrade head` |
+| Схема в снимке `0001_baseline` (нет `accounts.updated_at`, нет индексов 0003) | штамп `0001_baseline`, затем `upgrade head` (включая конверсию 0002) |
+| Схема соответствует актуальным моделям (есть `updated_at` и все 5 индексов 0003) | штамп head, `upgrade head` — no-op |
+| Частичная/неизвестная комбинация | `RuntimeError` с деталями — ручная проверка, мигратор ничего не применяет |
+
+Перед первым запуском на существующей БД проверьте на копии:
+`alembic_version`, наличие `accounts.updated_at` и индексов
+`ix_vacancies_actual_created`, `ix_account_vacancy_account_date`,
+`ix_account_vacancy_hh_status`, `ix_response_errors_account_created`,
+`ix_parsing_log_window_started`.
+
 ## Ротация пароля БД
 
 Порядок важен: сначала меняем пароль в PostgreSQL, сразу же обновляем `.env`
@@ -94,6 +113,13 @@ docker compose up -d
 POSTGRES_USER: ${DB_USER:?DB_USER не задан в .env}
 POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD не задан в .env}
 ```
+
+Контейнеры worker/web/migrate по-прежнему получают `.env` через `env_file`
+(приложению нужны и другие переменные, а `Settings` читает тот же файл),
+но креды нигде в compose не дублируются и не хардкодятся: единственное
+место значений `DB_USER`/`DB_PASSWORD` — файл `.env`. В `app/config.py`
+остались dev-fallback'и `user`/`pass` для запуска без `.env` вне Docker;
+в compose окружение всегда задано явно.
 
 Если том `pgdata` был создан другим пользователем (например, старым
 `POSTGRES_USER=postgres`), новый `POSTGRES_USER` не пересоздаст роль.
