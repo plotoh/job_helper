@@ -2,6 +2,8 @@ from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 from playwright.async_api import BrowserContext
 
+from app.hh_client.response_status import ResponseStatus
+
 
 class IVacancyListParser(ABC):
     @abstractmethod
@@ -23,6 +25,6 @@ class IResponseService(ABC):
             resume_id: str,
             message: str,
             context: BrowserContext
-    ) -> bool:
-        """Откликнуться на вакансию. Возвращает True при успехе."""
+    ) -> ResponseStatus:
+        """Откликнуться на вакансию. Возвращает статус отклика."""
         pass

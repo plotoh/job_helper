@@ -1,12 +1,12 @@
 import asyncio
 import logging
-from datetime import datetime
 from sqlalchemy import select
 
 from app.config import settings
 from app.db import AsyncSessionLocal
 from app.db.models import Vacancy
 from app.scoring.scorer import VacancyScorer
+from app.utils.time_utils import as_utc_naive, utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ async def update_vacancies(force: bool = False):
         for idx, vac in enumerate(vacancies, 1):
             # 1. Актуальность (всегда проверяем)
             is_actual = True
-            if vac.created_at and (datetime.now() - vac.created_at).days >= settings.VACANCY_TTL_DAYS:
+            if vac.created_at and (utc_now_naive() - as_utc_naive(vac.created_at)).days >= settings.VACANCY_TTL_DAYS:
                 is_actual = False
             if vac.used_count >= settings.MAX_USES_PER_VACANCY:
                 is_actual = False

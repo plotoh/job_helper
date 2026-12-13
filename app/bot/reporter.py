@@ -2,8 +2,18 @@ import logging
 from datetime import datetime, timedelta
 from sqlalchemy import select, func, and_
 from app.db.database import AsyncSessionLocal
-from app.db.models import ParsingLog, AccountDailyState, ResponseError, Account
-from app.utils.time_utils import msk_now
+from app.db.models import (
+    AccountDailyState,
+    AccountVacancy,
+    Account,
+    ParsingLog,
+    ResponseError,
+)
+from app.utils.time_utils import (
+    msk_day_start_utc_naive,
+    msk_now,
+    utc_now_naive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -11,9 +21,8 @@ logger = logging.getLogger(__name__)
 async def get_parsing_stats() -> dict:
     logger.debug("📊 Запрос статистики парсинга...")
     now = msk_now()
-    now_naive = now.replace(tzinfo=None)
-    today_start = datetime.combine(now.date(), datetime.min.time())
-    hour_ago_naive = now_naive - timedelta(hours=1)
+    today_start = msk_day_start_utc_naive(now.date())
+    hour_ago_naive = utc_now_naive() - timedelta(hours=1)
 
     async with AsyncSessionLocal() as session:
         hour_result = await session.execute(
@@ -35,9 +44,8 @@ async def get_parsing_stats() -> dict:
 async def get_accounts_stats() -> list:
     logger.debug("📊 Запрос статистики аккаунтов...")
     now = msk_now()
-    now_naive = now.replace(tzinfo=None)
     today = now.date()
-    hour_ago_naive = now_naive - timedelta(hours=1)
+    hour_ago_naive = utc_now_naive() - timedelta(hours=1)
 
     async with AsyncSessionLocal() as session:
         accounts = (await session.execute(select(Account))).scalars().all()
@@ -56,6 +64,18 @@ async def get_accounts_stats() -> list:
             )
             error_count = errors.scalar() or 0
 
+            unknown = await session.execute(
+                select(func.count(AccountVacancy.hh_id))
+                .where(
+                    and_(
+                        AccountVacancy.account_id == acc.id,
+                        AccountVacancy.response_date >= hour_ago_naive,
+                        AccountVacancy.response_status == 'outcome_unknown',
+                    )
+                )
+            )
+            unknown_count = unknown.scalar() or 0
+
             if state:
                 stats.append({
                     "id": acc.id,
@@ -64,6 +84,7 @@ async def get_accounts_stats() -> list:
                     "limit": state.daily_limit,
                     "status": state.status,
                     "errors": error_count,
+                    "unknown": unknown_count,
                     "pause_until": state.pause_until
                 })
             else:
@@ -74,6 +95,7 @@ async def get_accounts_stats() -> list:
                     "limit": "?",
                     "status": "no data",
                     "errors": error_count,
+                    "unknown": unknown_count,
                     "pause_until": None
                 })
 
@@ -85,7 +107,7 @@ async def generate_report() -> str:
     logger.info("📝 Формирование общего отчёта...")
     parsing = await get_parsing_stats()
     accounts = await get_accounts_stats()
-    now_naive = msk_now().replace(tzinfo=None)
+    now_naive = utc_now_naive()
 
     lines = [f"📊 **Отчёт за час**", f"🔍 **Парсинг:** {parsing['hour']} за час | {parsing['day']} за день"]
 
@@ -96,8 +118,10 @@ async def generate_report() -> str:
         if acc["pause_until"] and acc["pause_until"] > now_naive:
             mins = int((acc["pause_until"] - now_naive).total_seconds() / 60)
             pause_info = f" (пауза {mins} мин)"
+        unknown_info = f", неизвестных: {acc['unknown']}" if acc.get("unknown") else ""
         lines.append(
-            f"{status_emoji} **{acc['username']}:** {acc['done']} / {acc['limit']} (ошибок: {acc['errors']}){pause_info}")
+            f"{status_emoji} **{acc['username']}:** {acc['done']} / {acc['limit']} "
+            f"(ошибок: {acc['errors']}{unknown_info}){pause_info}")
 
     lines.append("🕐 Обновление каждый час.")
     report = "\n".join(lines)
@@ -108,9 +132,8 @@ async def generate_report() -> str:
 async def get_user_stats(telegram_id: int) -> str:
     logger.info(f"📝 Формирование статистики для пользователя {telegram_id}...")
     now = msk_now()
-    now_naive = now.replace(tzinfo=None)
     today = now.date()
-    hour_ago_naive = now_naive - timedelta(hours=1)
+    hour_ago_naive = utc_now_naive() - timedelta(hours=1)
 
     async with AsyncSessionLocal() as session:
         account = await session.get(Account, telegram_id)
@@ -133,8 +156,8 @@ async def get_user_stats(telegram_id: int) -> str:
         if state:
             status_emoji = {"active": "🟢", "paused": "⏸️", "completed": "✅", "pending": "⏳"}.get(state.status, "⚪")
             pause_info = ""
-            if state.pause_until and state.pause_until > now_naive:
-                mins = int((state.pause_until - now_naive).total_seconds() / 60)
+            if state.pause_until and state.pause_until > utc_now_naive():
+                mins = int((state.pause_until - utc_now_naive()).total_seconds() / 60)
                 pause_info = f" (пауза {mins} мин)"
 
             logger.info(f"✅ Статистика для {telegram_id} сформирована")

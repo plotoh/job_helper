@@ -13,11 +13,12 @@ from app.db.repositories.account_state_repo import AccountStateRepository
 from app.hh_client.browser_manager import BrowserManager
 from app.scheduler.account_worker import AccountWorker
 from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
+from app.scheduler.healthcheck import HEARTBEAT_FILE
 from app.scheduler.parsing_scheduler import ParsingScheduler
 from app.utils.settings_utils import get_setting, set_setting, effective_settings
-from app.utils.time_utils import msk_now, MSK_TZ, msk_today
-from app.utils.proxy_utils import build_proxy_dict
 from app.utils.log_retention import prune_logs
+from app.utils.proxy_utils import build_proxy_dict
+from app.utils.time_utils import msk_now, MSK_TZ, msk_today
 
 
 def setup_logging():
@@ -33,10 +34,10 @@ def setup_logging():
     console_handler.setFormatter(logging.Formatter(log_format))
     root_logger.addHandler(console_handler)
 
-    log_dir = Path("logs")
-    log_dir.mkdir(exist_ok=True)
+    log_dir = Path(settings.LOGS_DIR)
+    log_dir.mkdir(parents=True, exist_ok=True)
     file_handler = RotatingFileHandler(
-        "logs/worker.log",
+        str(log_dir / "worker.log"),
         maxBytes=10 * 1024 * 1024,
         backupCount=5,
         encoding='utf-8',
@@ -46,7 +47,9 @@ def setup_logging():
     root_logger.addHandler(file_handler)
 
     root_logger.setLevel(log_level)
-    logging.getLogger(__name__).info("Логирование настроено: stdout + logs/worker.log")
+    logging.getLogger(__name__).info(
+        "Логирование настроено: stdout + %s/worker.log", settings.LOGS_DIR
+    )
 
 
 class Worker:
@@ -59,6 +62,9 @@ class Worker:
         self.parsing_task = None
         self.force_parsing_task = None
         self.daily_planner_task = None
+        self.maintenance_task = None
+        self.heartbeat_task = None
+        self.fatal_error: BaseException | None = None
         self.stop_event = asyncio.Event()
         self.template = self._load_template()
 
@@ -67,6 +73,46 @@ class Worker:
         if not template_path.exists():
             raise FileNotFoundError(f"Template file {template_path} not found")
         return template_path.read_text(encoding='utf-8')
+
+    # ---------- Supervision ----------
+
+    def _spawn(self, name: str, coro) -> asyncio.Task:
+        """Создать именованную задачу и повесить на неё done-callback."""
+        task = asyncio.create_task(coro, name=name)
+        task.add_done_callback(self._on_task_done)
+        return task
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        """Fail-fast: необработанное исключение в задаче останавливает worker.
+
+        Контейнер перезапускается политикой `restart: unless-stopped`,
+        поэтому in-process restart не нужен (и не безопасен: контексты
+        браузера и аккаунтов не гарантируют восстановление).
+        """
+        logger = logging.getLogger(__name__)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is None:
+            logger.warning("Задача %s завершилась без ошибки", task.get_name())
+            return
+        logger.error(
+            "Задача %s упала: %s", task.get_name(), exc, exc_info=exc
+        )
+        if self.fatal_error is None:
+            self.fatal_error = exc
+        self.stop_event.set()
+
+    async def _heartbeat_loop(self):
+        """Обновляет heartbeat-файл для Docker healthcheck."""
+        logger = logging.getLogger(__name__)
+        while not self.stop_event.is_set():
+            try:
+                HEARTBEAT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                HEARTBEAT_FILE.write_text(str(msk_now().timestamp()), encoding="utf-8")
+            except OSError:
+                logger.warning("Не удалось обновить heartbeat", exc_info=True)
+            await self._interruptible_sleep(30)
 
     async def _check_force_parsing(self):
         logger = logging.getLogger(__name__)
@@ -142,8 +188,8 @@ class Worker:
         )
 
         self.parsing_scheduler = ParsingScheduler(self.parsing_context)
-        self.parsing_task = asyncio.create_task(self.parsing_scheduler.run())
-        self.force_parsing_task = asyncio.create_task(self._check_force_parsing())
+        self.parsing_task = self._spawn("parsing", self.parsing_scheduler.run())
+        self.force_parsing_task = self._spawn("force-parsing", self._check_force_parsing())
 
         # --- Аккаунты ---
         async with AsyncSessionLocal() as session:
@@ -182,29 +228,40 @@ class Worker:
                     browser_manager=self.browser_manager,
                 )
                 self.account_workers.append(worker)
-                self.worker_tasks.append(asyncio.create_task(worker.run()))
+                self.worker_tasks.append(
+                    self._spawn(f"account-{acc.id}", worker.run())
+                )
         else:
             logger.info("Responses DISABLED. No account workers started.")
 
-        self.daily_planner_task = asyncio.create_task(self._daily_planner_loop())
+        self.daily_planner_task = self._spawn("daily-planner", self._daily_planner_loop())
+        self.maintenance_task = self._spawn("maintenance", self._maintenance_loop())
+        self.heartbeat_task = self._spawn("heartbeat", self._heartbeat_loop())
 
         await self.stop_event.wait()
         await self.stop()
+
+        if self.fatal_error is not None:
+            logger.error(
+                "Worker остановлен из-за падения задачи: %r", self.fatal_error
+            )
+            raise SystemExit(1)
 
     async def _daily_planner_loop(self):
         logger = logging.getLogger(__name__)
         try:
             while not self.stop_event.is_set():
-                now = msk_now()
                 next_run = datetime.combine(
                     msk_today() + timedelta(days=1), time(0, 5)
                 ).replace(tzinfo=MSK_TZ)
-                sleep_seconds = (next_run - now).total_seconds()
+                sleep_seconds = (next_run - msk_now()).total_seconds()
                 if sleep_seconds > 0:
                     await self._interruptible_sleep(sleep_seconds)
 
+                # Пересчитываем «сейчас» после сна, иначе планировщик
+                # работает с датой предыдущего дня.
+                now = msk_now()
                 logger.info("Generating daily limits and pauses for all accounts")
-                await asyncio.to_thread(prune_logs)
                 async with AsyncSessionLocal() as session:
                     accounts = await AccountRepository(session).list_all(only_enabled=True)
                     today = now.date()
@@ -239,6 +296,23 @@ class Worker:
             logger.info("Daily planner loop cancelled")
             raise
 
+    async def _maintenance_loop(self):
+        """Обслуживание логов: ретеншен + архив responses, раз в сутки."""
+        logger = logging.getLogger(__name__)
+        while not self.stop_event.is_set():
+            try:
+                result = await asyncio.to_thread(
+                    prune_logs,
+                    logs_dir=settings.LOGS_DIR,
+                    archive_responses_dir=settings.RESPONSES_ARCHIVE_DIR,
+                    max_age_days=settings.LOG_MAX_AGE_DAYS,
+                    max_total_bytes=settings.LOG_MAX_TOTAL_BYTES,
+                )
+                logger.info("Логи: %s", result)
+            except Exception:
+                logger.exception("Ошибка обслуживания логов")
+            await self._interruptible_sleep(24 * 3600)
+
     async def _cleanup_old_vacancies(self):
         logger = logging.getLogger(__name__)
         logger.info("Cleaning up old vacancies...")
@@ -249,9 +323,9 @@ class Worker:
         logger.info("Cleanup completed.")
 
     async def _interruptible_sleep(self, seconds: float):
-        end_time = asyncio.get_event_loop().time() + seconds
+        end_time = asyncio.get_running_loop().time() + seconds
         while not self.stop_event.is_set():
-            remaining = end_time - asyncio.get_event_loop().time()
+            remaining = end_time - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
             await asyncio.sleep(min(remaining, 10))
@@ -269,7 +343,8 @@ class Worker:
 
         tasks = []
         for t in [self.parsing_task, self.force_parsing_task,
-                  self.daily_planner_task]:
+                  self.daily_planner_task, self.maintenance_task,
+                  self.heartbeat_task]:
             if t:
                 tasks.append(t)
         tasks.extend(self.worker_tasks)
@@ -278,13 +353,19 @@ class Worker:
             task.cancel()
 
         await asyncio.gather(*tasks, return_exceptions=True)
+
+        # heartbeat удаляем последним: healthcheck не должен «мигать» во время
+        # штатной остановки, пока задачи ещё завершаются.
+        try:
+            HEARTBEAT_FILE.unlink()
+        except OSError:
+            pass
         await self.browser_manager.stop()
         logger.info("Worker stopped")
 
 
 async def main():
     setup_logging()
-    prune_logs()
     worker = Worker()
     loop = asyncio.get_running_loop()
 
@@ -292,7 +373,11 @@ async def main():
         asyncio.create_task(worker.stop())
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, shutdown)
+        try:
+            loop.add_signal_handler(sig, shutdown)
+        except (NotImplementedError, RuntimeError):
+            # Windows/ProactorEventLoop не поддерживает add_signal_handler
+            pass
 
     await worker.start()
 

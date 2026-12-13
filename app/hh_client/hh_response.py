@@ -8,6 +8,7 @@ from playwright.async_api import BrowserContext
 
 from app.config import settings
 from app.hh_client.interfaces import IResponseService
+from app.hh_client.response_status import ResponseStatus
 
 logger = logging.getLogger(__name__)
 
@@ -103,11 +104,12 @@ class HHResponseService(IResponseService):
             except Exception:
                 pass
 
-    async def _is_logged_in(self, page) -> bool:
+    async def _is_logged_in(self, page) -> bool | None:
         """
         Проверяет, залогинен ли пользователь.
         True  — явные признаки авторизации.
         False — явные признаки гостя (форма логина/регистрации).
+        None  — вёрстка не дала однозначного ответа.
         """
         # Явные маркеры гостя
         for sel in [
@@ -135,10 +137,9 @@ class HHResponseService(IResponseService):
             except Exception:
                 continue
 
-        # Не удалось определить — считаем залогиненным,
-        # чтобы не блокировать работу при изменении вёрстки hh.ru
-        logger.debug("🤔 Не удалось определить статус авторизации")
-        return True
+        # Не удалось определить — не считаем залогиненным молча.
+        logger.warning("🤔 Не удалось определить статус авторизации — продолжаем с риском")
+        return None
 
     async def _safe_click(self, locator, label: str = "element") -> bool:
         """Пробует 4 стратегии клика. True, если хоть одна сработала."""
@@ -173,7 +174,7 @@ class HHResponseService(IResponseService):
         return False
 
     async def _dump_page_debug(self, page, tag: str):
-        debug_dir = Path("logs/debug")
+        debug_dir = Path(settings.LOGS_DIR) / "debug"
         debug_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -455,11 +456,24 @@ class HHResponseService(IResponseService):
             return 'test_required'
         if await self._has_success_marker(page):
             return 'success'
-        return 'success'
+        # Маркера успеха нет — отклик мог уйти, но подтверждения нет.
+        logger.warning("⚠️ Письмо отправлено, но маркер успеха не найден")
+        return ResponseStatus.OUTCOME_UNKNOWN.value
 
     # ---------- Основной метод ----------
 
     async def respond_to_vacancy(
+            self, vacancy_url: str, resume_id: str, message: str, context: BrowserContext
+    ) -> ResponseStatus:
+        """Отклик на вакансию. Возвращает типизированный статус."""
+        raw = await self._respond_to_vacancy(vacancy_url, resume_id, message, context)
+        try:
+            return ResponseStatus(raw)
+        except ValueError:
+            logger.error("❌ Неизвестный статус отклика: %r", raw)
+            return ResponseStatus.FAILED
+
+    async def _respond_to_vacancy(
             self, vacancy_url: str, resume_id: str, message: str, context: BrowserContext
     ) -> str:
         try:
@@ -474,10 +488,13 @@ class HHResponseService(IResponseService):
             await asyncio.sleep(1)
 
             # --- Проверка авторизации ---
-            if not await self._is_logged_in(page):
+            logged_in = await self._is_logged_in(page)
+            if logged_in is False:
                 logger.error("❌ Пользователь НЕ авторизован (cookies устарели?)")
                 await self._dump_page_debug(page, "not_logged_in")
                 return 'auth_required'
+            if logged_in is None:
+                logger.warning("⚠️ Статус авторизации не определён — продолжаем")
             logger.info("🔬 [diag] авторизация OK")
 
             # --- Уже откликались ---
@@ -612,7 +629,7 @@ class HHResponseService(IResponseService):
                     return 'wo_soprovod'
                 logger.warning("❌ Ни поля письма, ни признаков успеха")
                 await self._dump_page_debug(page, "no_field_no_success")
-                return 'failed'
+                return ResponseStatus.OUTCOME_UNKNOWN.value
 
             # --- Заполняем письмо ---
             logger.info("🔬 [diag] заполняем поле письма")
@@ -651,7 +668,7 @@ class HHResponseService(IResponseService):
             if await page.locator('div[data-qa="vacancy-response-error"]').count() > 0:
                 return 'failed'
             await self._dump_page_debug(page, "unclear_result")
-            return 'failed'
+            return ResponseStatus.OUTCOME_UNKNOWN.value
 
         except Exception as e:
             logger.error(f"💥 Ошибка при отклике на {vacancy_url}: {e}")

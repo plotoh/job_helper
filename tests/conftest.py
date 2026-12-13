@@ -1,13 +1,33 @@
-import asyncio
+import os
+
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+
 from app.db.models import Base
-from app.config import settings
 
-TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+# По умолчанию — SQLite в памяти. Тесты с маркером `pg` требуют PostgreSQL:
+#   $env:HH_TEST_PG_URL="postgresql+asyncpg://user:pass@localhost:5432/hhparser_test"
+TEST_DATABASE_URL = os.environ.get(
+    "HH_TEST_PG_URL", "sqlite+aiosqlite:///:memory:"
+)
 
 
-# engine теперь создаётся для каждой тестовой функции (scope="function")
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "pg: требует PostgreSQL (AT TIME ZONE и др.)"
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    if os.environ.get("HH_TEST_PG_URL"):
+        return
+    skip = pytest.mark.skip(reason="нужен PostgreSQL: задайте HH_TEST_PG_URL")
+    for item in items:
+        if "pg" in item.keywords:
+            item.add_marker(skip)
+
+
+# engine создаётся для каждой тестовой функции (scope="function")
 @pytest.fixture(scope="function")
 async def engine():
     engine = create_async_engine(TEST_DATABASE_URL, echo=False)

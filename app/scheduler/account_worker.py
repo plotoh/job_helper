@@ -7,15 +7,18 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
 
+from sqlalchemy import update as sa_update
+
 from app.config import settings
 from app.db import AsyncSessionLocal
-from app.db.models import Account
+from app.db.models import Account, Vacancy
 from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import AccountStateRepository
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 from app.hh_client.hh_response import HHResponseService
 from app.hh_client.message_generator import generate_message
+from app.hh_client.response_status import ResponseStatus, SUCCESS_STATUSES
 from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
 from app.utils.proxy_utils import build_proxy_dict
 from app.utils.settings_utils import (
@@ -24,7 +27,7 @@ from app.utils.settings_utils import (
     get_include_senior,
     effective_settings,
 )
-from app.utils.time_utils import msk_now, MSK_TZ
+from app.utils.time_utils import msk_now, MSK_TZ, utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +41,7 @@ def setup_account_logger(account_id: int) -> logging.Logger:
     acc_logger.setLevel(logging.DEBUG)
     acc_logger.propagate = True
 
-    log_dir = Path("logs/accounts")
+    log_dir = Path(settings.LOGS_DIR) / "accounts"
     log_dir.mkdir(parents=True, exist_ok=True)
     fh = RotatingFileHandler(
         log_dir / f"{account_id}.log",
@@ -95,14 +98,14 @@ class AccountWorker:
     async def _interruptible_sleep(self, seconds: float, watch_pause: bool = False):
         if seconds >= 300:
             self.log.info(f"💤 Сон {seconds / 60:.1f} мин (watch_pause={watch_pause})")
-        end_time = asyncio.get_event_loop().time() + seconds
-        last_db_check = asyncio.get_event_loop().time()
+        end_time = asyncio.get_running_loop().time() + seconds
+        last_db_check = asyncio.get_running_loop().time()
         while not self.stop_event.is_set():
-            remaining = end_time - asyncio.get_event_loop().time()
+            remaining = end_time - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
 
-            now_loop = asyncio.get_event_loop().time()
+            now_loop = asyncio.get_running_loop().time()
             if now_loop - last_db_check >= 30:
                 last_db_check = now_loop
                 try:
@@ -309,7 +312,7 @@ class AccountWorker:
 
         # --- Пауза по pause_until ---
         if state_status == 'paused' and state_pause_until:
-            now_naive = now.replace(tzinfo=None)
+            now_naive = utc_now_naive()
             if state_pause_until > now_naive:
                 sleep_seconds = (state_pause_until - now_naive).total_seconds()
                 self.log.info(f"⏸️ Пауза до {state_pause_until} ({sleep_seconds / 60:.1f} мин)")
@@ -336,7 +339,7 @@ class AccountWorker:
                 f"☕ Запланированная пауза до {pause_end.strftime('%H:%M')} "
                 f"({sleep_seconds / 60:.1f} мин)"
             )
-            pause_until_naive = (now + timedelta(seconds=sleep_seconds)).replace(tzinfo=None)
+            pause_until_naive = utc_now_naive() + timedelta(seconds=sleep_seconds)
             async with AsyncSessionLocal() as s:
                 await AccountStateRepository(s).update_status(
                     self.account_id, today, 'paused', pause_until=pause_until_naive
@@ -399,9 +402,10 @@ class AccountWorker:
             "other_country_skipped": "🌍",
             "auth_required": "🔐",
             "vacancy_archived": "📦",
+            "outcome_unknown": "❔",
         }.get(status, "❓")
 
-        log_dir = Path("logs/responses")
+        log_dir = Path(settings.LOGS_DIR) / "responses"
         log_dir.mkdir(parents=True, exist_ok=True)
         today_str = msk_now().strftime("%Y-%m-%d")
         log_file = log_dir / f"responses_{today_str}.txt"
@@ -417,7 +421,7 @@ class AccountWorker:
         await loop.run_in_executor(None, self._write_log, log_file, line)
 
         if status == 'test_required':
-            test_dir = Path("logs/tests")
+            test_dir = Path(settings.LOGS_DIR) / "tests"
             test_dir.mkdir(parents=True, exist_ok=True)
             test_file = test_dir / f"tests_{today_str}.txt"
             test_line = (
@@ -497,129 +501,122 @@ class AccountWorker:
             self.log.exception("exception during response")
             async with AsyncSessionLocal() as s2:
                 await ResponseErrorRepository(s2).add(
-                    self.account_id, v_id, str(e), error_type='exception'
+                    self.account_id, v_id, str(e),
+                    error_type='exception', commit=False,
                 )
                 await VacancyRepository(s2).mark_responded(
-                    self.account_id, v_id, status="failed", commit=True
+                    self.account_id, v_id, status="failed", commit=False
                 )
+                await s2.commit()
             await self._log_response(v_id, v_title, v_url, 'failed', str(e))
             return
 
-        if response_status != 'auth_required':
+        if response_status != ResponseStatus.AUTH_REQUIRED:
             self.auth_failures = 0
 
         # ============================================================
-        # ТРАНЗАКЦИЯ 2: записать результат
+        # ТРАНЗАКЦИЯ 2: записать результат — один commit на отклик
         # ============================================================
+        status_value = getattr(response_status, "value", str(response_status))
+        known = {s.value for s in ResponseStatus}
+        if status_value not in known:
+            self.log.error(f"❓ неизвестный статус отклика: {status_value!r}")
+            status_value = ResponseStatus.FAILED.value
+
+        new_done = None
         async with AsyncSessionLocal() as s3:
             vacancy_repo = VacancyRepository(s3)
             error_repo = ResponseErrorRepository(s3)
             state_repo = AccountStateRepository(s3)
 
-            # --- success / wo_soprovod ---
-            if response_status in ('success', 'wo_soprovod'):
-                await vacancy_repo.increment_used_count(v_id)
-                new_done = await state_repo.increment_done(self.account_id, today)
-                await vacancy_repo.mark_responded(
-                    self.account_id, v_id, status=response_status, commit=True
+            if status_value in SUCCESS_STATUSES:
+                await vacancy_repo.increment_used_count(v_id, commit=False)
+                new_done = await state_repo.increment_done(
+                    self.account_id, today, commit=False
                 )
-                label = ('✅ отклик с письмом' if response_status == 'success'
-                         else '⚠️ отклик без письма')
-                self.log.info(f"{label} на {v_id}, done {new_done}/{daily_limit}")
-                await self._log_response(v_id, v_title, v_url, response_status)
-                return
-
-            # --- test_required ---
-            if response_status == 'test_required':
-                await vacancy_repo.mark_responded(
-                    self.account_id, v_id, status="test_required", commit=True
+            elif status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
+                await error_repo.add(
+                    self.account_id, v_id,
+                    "нет маркера успеха: результат отклика неизвестен",
+                    error_type='outcome_unknown', commit=False,
                 )
-                self.log.info(f"🧪 вакансия {v_id} требует теста")
-                await self._log_response(v_id, v_title, v_url, 'test_required',
-                                         'тест от работодателя')
-                return
-
-            # --- already_responded ---
-            if response_status == 'already_responded':
-                await vacancy_repo.mark_responded(
-                    self.account_id, v_id, status="already_responded", commit=True
+            elif status_value == ResponseStatus.FAILED.value:
+                await error_repo.add(
+                    self.account_id, v_id, "response_failed",
+                    error_type='response_failed', commit=False,
                 )
-                self.log.info(f"♻️ вакансия {v_id} уже откликнута ранее")
-                await self._log_response(v_id, v_title, v_url, 'already_responded',
-                                         'отклик уже был сделан ранее')
-                return
-
-            # --- other_country_skipped ---
-            if response_status == 'other_country_skipped':
-                await vacancy_repo.mark_responded(
-                    self.account_id, v_id, status="other_country_skipped", commit=True
+            elif status_value == ResponseStatus.AUTH_REQUIRED.value:
+                await error_repo.add(
+                    self.account_id, v_id, "auth_required: cookies expired",
+                    error_type='auth', commit=False,
                 )
-                self.log.info(f"🌍 вакансия {v_id} в другой стране — пропускаем")
-                await self._log_response(v_id, v_title, v_url, 'other_country_skipped',
-                                         'вакансия в другой стране')
-                return
-
-            # --- vacancy_archived ---
-            if response_status == 'vacancy_archived':
-                await vacancy_repo.mark_responded(
-                    self.account_id, v_id, status="vacancy_archived", commit=True
-                )
-                from sqlalchemy import update as sa_update
-                from app.db.models import Vacancy as V
+            elif status_value == ResponseStatus.ARCHIVED.value:
                 await s3.execute(
-                    sa_update(V).where(V.hh_id == v_id).values(is_actual=False)
+                    sa_update(Vacancy).where(Vacancy.hh_id == v_id)
+                    .values(is_actual=False)
                 )
-                await s3.commit()
-                self.log.info(f"📦 вакансия {v_id} в архиве — деактивируем")
-                await self._log_response(v_id, v_title, v_url, 'vacancy_archived',
-                                         'вакансия в архиве на hh.ru')
-                return
 
-            # --- failed ---
-            if response_status == 'failed':
-                await error_repo.add(
-                    self.account_id, v_id,
-                    "response_failed", error_type='response_failed',
-                )
-                await vacancy_repo.mark_responded(
-                    self.account_id, v_id, status="failed", commit=True
-                )
-                self.log.warning(f"❌ вакансия {v_id}: неудача при отклике")
-                await self._log_response(v_id, v_title, v_url, 'failed', '')
-                return
-
-            # --- auth_required ---
-            if response_status == 'auth_required':
-                await vacancy_repo.mark_responded(
-                    self.account_id, v_id, status="auth_required", commit=True
-                )
-                await error_repo.add(
-                    self.account_id, v_id,
-                    "auth_required: cookies expired", error_type='auth',
-                )
-                self.log.warning(f"🔐 вакансия {v_id}: требуется авторизация на hh.ru")
-                await self._log_response(v_id, v_title, v_url, 'auth_required',
-                                         'требуется авторизация hh.ru')
-                self.auth_failures += 1
-                if self.auth_failures >= 3:
-                    self.log.error(
-                        "🔐 Cookies устарели — 3 подряд auth_required. Пауза 30 минут."
-                    )
-                    self.auth_failures = 0
-                    await self._interruptible_sleep(1800, watch_pause=False)
-                return
-
-            # --- unknown ---
-            await error_repo.add(
-                self.account_id, v_id,
-                f"Unknown response status: {response_status}",
-                error_type='unknown',
-            )
             await vacancy_repo.mark_responded(
-                self.account_id, v_id, status="failed", commit=True
+                self.account_id, v_id, status=status_value, commit=False
             )
-            await self._log_response(v_id, v_title, v_url, 'failed',
-                                     f'Unknown status: {response_status}')
+            await s3.commit()
+
+        # ---------- Побочные эффекты — только после успешного commit ----------
+        if status_value in SUCCESS_STATUSES:
+            label = ('✅ отклик с письмом'
+                     if status_value == ResponseStatus.SUCCESS.value
+                     else '⚠️ отклик без письма')
+            self.log.info(f"{label} на {v_id}, done {new_done}/{daily_limit}")
+            await self._log_response(v_id, v_title, v_url, status_value)
+            return
+
+        if status_value == ResponseStatus.TEST_REQUIRED.value:
+            self.log.info(f"🧪 вакансия {v_id} требует теста")
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'тест от работодателя')
+            return
+
+        if status_value == ResponseStatus.ALREADY_RESPONDED.value:
+            self.log.info(f"♻️ вакансия {v_id} уже откликнута ранее")
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'отклик уже был сделан ранее')
+            return
+
+        if status_value == ResponseStatus.OTHER_COUNTRY.value:
+            self.log.info(f"🌍 вакансия {v_id} в другой стране — пропускаем")
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'вакансия в другой стране')
+            return
+
+        if status_value == ResponseStatus.ARCHIVED.value:
+            self.log.info(f"📦 вакансия {v_id} в архиве — деактивируем")
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'вакансия в архиве на hh.ru')
+            return
+
+        if status_value == ResponseStatus.AUTH_REQUIRED.value:
+            self.log.warning(f"🔐 вакансия {v_id}: требуется авторизация на hh.ru")
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'требуется авторизация hh.ru')
+            self.auth_failures += 1
+            if self.auth_failures >= 3:
+                self.log.error(
+                    "🔐 Cookies устарели — 3 подряд auth_required. Пауза 30 минут."
+                )
+                self.auth_failures = 0
+                await self._interruptible_sleep(1800, watch_pause=False)
+            return
+
+        if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
+            self.log.warning(
+                f"❔ вакансия {v_id}: результат отклика неизвестен — проверьте вручную"
+            )
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'нет маркера успеха, проверьте отклик')
+            return
+
+        self.log.warning(f"❌ вакансия {v_id}: неудача при отклике")
+        await self._log_response(v_id, v_title, v_url, ResponseStatus.FAILED.value, '')
 
     async def stop(self):
         self.stop_event.set()

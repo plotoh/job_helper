@@ -22,7 +22,13 @@ from app.hh_client.detail_parser import HHVacancyDetailParser
 from app.hh_client.list_parser import HHVacancyListParser
 from app.hh_client.vacancy_filter import VacancyFilter
 from app.scoring.scorer import VacancyScorer
-from app.utils.time_utils import msk_now, MSK_TZ
+from app.utils.time_utils import (
+    msk_now,
+    MSK_TZ,
+    utc_now_naive,
+    as_utc_naive,
+    msk_day_start_utc_naive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +63,9 @@ class ParsingScheduler:
 
     async def _interruptible_sleep(self, seconds: float):
         """Спит с проверкой stop_event каждые 10 секунд."""
-        end_time = asyncio.get_event_loop().time() + seconds
+        end_time = asyncio.get_running_loop().time() + seconds
         while not self.stop_event.is_set():
-            remaining = end_time - asyncio.get_event_loop().time()
+            remaining = end_time - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
             await asyncio.sleep(min(remaining, 10))
@@ -151,7 +157,7 @@ class ParsingScheduler:
                         stmt = select(ParsingLog).where(
                             and_(
                                 ParsingLog.window_index == idx,
-                                ParsingLog.started_at >= datetime.combine(now.date(), time(0, 0))
+                                ParsingLog.started_at >= msk_day_start_utc_naive(now.date())
                             )
                         ).order_by(ParsingLog.started_at.desc())
                         # TODO: при масштабировании использовать with_for_update(skip_locked=True)
@@ -159,7 +165,10 @@ class ParsingScheduler:
                         existing = result.scalars().first()
 
                         if existing:
-                            if existing.status == 'started' and (now - existing.started_at).total_seconds() > 1800:
+                            started_ago = (
+                                utc_now_naive() - as_utc_naive(existing.started_at)
+                            ).total_seconds()
+                            if existing.status == 'started' and started_ago > 1800:
                                 logger.warning(f"Window {idx} stuck as 'started' for >30min, removing and re-running")
                                 await session.delete(existing)
                                 await session.commit()
@@ -202,10 +211,10 @@ class ParsingScheduler:
     async def _run_parsing(self, window_idx: int):
         logger.info(f"Starting parsing for window {window_idx}")
         start_time = msk_now()
-        start_time_naive = start_time.replace(tzinfo=None)
+        start_time_naive = utc_now_naive()
 
         # Проверка дневного лимита
-        today_start = start_time.replace(hour=0, minute=0, second=0, microsecond=0).replace(tzinfo=None)
+        today_start = msk_day_start_utc_naive(start_time.date())
         async with AsyncSessionLocal() as session:
             total_today = await session.execute(
                 select(func.sum(ParsingLog.vacancies_found))
@@ -348,7 +357,7 @@ class ParsingScheduler:
                 stmt = select(ParsingLog).where(ParsingLog.id == log_id)
                 result = await session.execute(stmt)
                 log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = msk_now().replace(tzinfo=None)
+                log_entry_db.finished_at = utc_now_naive()
                 log_entry_db.vacancies_found = total_saved
                 log_entry_db.status = 'success'
                 await session.commit()
@@ -360,7 +369,7 @@ class ParsingScheduler:
                 stmt = select(ParsingLog).where(ParsingLog.id == log_id)
                 result = await session.execute(stmt)
                 log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = msk_now().replace(tzinfo=None)
+                log_entry_db.finished_at = utc_now_naive()
                 log_entry_db.status = 'failed'
                 log_entry_db.error = str(e)
                 await session.commit()

@@ -3,7 +3,7 @@ import logging
 from datetime import datetime
 from typing import Optional, Dict, Any
 
-from app.utils.time_utils import msk_now
+from app.utils.time_utils import as_utc_naive, utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -139,13 +139,10 @@ class VacancyScorer:
             except Exception:
                 return 0
 
-        # Убираем tz, если есть — сравниваем naive MSK
-        if getattr(created_at, 'tzinfo', None) is not None:
-            created_at_naive = created_at.replace(tzinfo=None)
-        else:
-            created_at_naive = created_at
+        # В БД время хранится как naive UTC — приводим к нему
+        created_at_naive = as_utc_naive(created_at)
 
-        now = msk_now().replace(tzinfo=None)
+        now = utc_now_naive()
         days_ago = (now - created_at_naive).days
 
         if days_ago <= 0:

@@ -8,6 +8,7 @@ from typing import Dict, Any, Optional, Tuple
 
 from playwright.async_api import BrowserContext
 
+from app.config import settings
 from app.hh_client.interfaces import IVacancyDetailParser
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
             pass
 
     async def _dump_page_debug(self, page, url: str):
-        debug_dir = Path("logs/debug")
+        debug_dir = Path(settings.LOGS_DIR) / "debug"
         debug_dir.mkdir(parents=True, exist_ok=True)
         m = re.search(r'/vacancy/(\d+)', url)
         vac_id = m.group(1) if m else "unknown"
