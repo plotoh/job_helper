@@ -2,7 +2,8 @@
 """Честные статусы HHResponseService: без ложного успеха и без ложного логина."""
 from unittest.mock import AsyncMock
 
-from app.hh_client.hh_response import HHResponseService
+from app.hh_client.hh_response import HHResponseService, TransientResponseError
+from app.hh_client.response_status import ResponseStatus
 
 
 def _page_with_button(mocker):
@@ -77,3 +78,36 @@ async def test_attach_letter_with_success_marker_is_success(mocker):
     mocker.patch("app.hh_client.hh_response.asyncio.sleep", AsyncMock())
 
     assert await service._attach_cover_letter(page, "Привет") == "success"
+
+
+async def test_unknown_raw_status_is_preserved_in_result(mocker):
+    """Неизвестная строка статуса не теряется: FAILED + raw_status + unknown_status."""
+    service = HHResponseService()
+    mocker.patch.object(
+        service, "_respond_to_vacancy", AsyncMock(return_value="some_future_status")
+    )
+
+    result = await service.respond_to_vacancy("https://hh.ru/vacancy/1", "r", "m", mocker.Mock())
+
+    assert result.status == ResponseStatus.FAILED
+    assert result.raw_status == "some_future_status"
+    assert result.error_type == "unknown_status"
+    assert "some_future_status" in result.details
+    assert result.transient is False
+
+
+async def test_transient_error_becomes_transient_result(mocker):
+    """Сбой исполнения → transient-результат для политики повторов воркера."""
+    service = HHResponseService()
+    mocker.patch.object(
+        service,
+        "_respond_to_vacancy",
+        AsyncMock(side_effect=TransientResponseError("browser crashed")),
+    )
+
+    result = await service.respond_to_vacancy("https://hh.ru/vacancy/1", "r", "m", mocker.Mock())
+
+    assert result.status == ResponseStatus.FAILED
+    assert result.transient is True
+    assert result.error_type == "exception"
+    assert "browser crashed" in result.details

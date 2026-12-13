@@ -169,13 +169,13 @@ async def test_respond(
             context = await browser_manager.create_context(cookies_source=cookies_file, proxy={})
 
         responder = HHResponseService()
-        status = await responder.respond_to_vacancy(
+        result = await responder.respond_to_vacancy(
             vacancy_url=vacancy_url,  # ← как передали, без пересборки
             resume_id=resume_id,
             message=message,
             context=context,
         )
-        return status
+        return result.status_value
     finally:
         await browser_manager.stop()
 

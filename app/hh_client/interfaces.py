@@ -3,7 +3,7 @@ from typing import Any, Dict, List
 
 from playwright.async_api import BrowserContext
 
-from app.hh_client.response_status import ResponseStatus
+from app.hh_client.response_result import ResponseResult
 
 
 class IVacancyListParser(ABC):
@@ -26,6 +26,6 @@ class IResponseService(ABC):
             resume_id: str,
             message: str,
             context: BrowserContext
-    ) -> ResponseStatus:
-        """Откликнуться на вакансию. Возвращает статус отклика."""
+    ) -> ResponseResult:
+        """Откликнуться на вакансию. Возвращает результат со статусом и контекстом."""
         pass

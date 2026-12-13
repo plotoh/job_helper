@@ -24,6 +24,7 @@ from app.hh_client.response_status import (
     ResponseStatus,
 )
 from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
+from app.scheduler.response_outcome import outcome_effects
 from app.utils.proxy_utils import build_proxy_dict
 from app.utils.settings_utils import (
     effective_settings,
@@ -441,6 +442,36 @@ class AccountWorker:
 
     # ---------- Отклик ----------
 
+    async def _handle_transient_failure(
+        self, v_id: str, v_title: str, v_url: str, *, error_type: str, details: str
+    ) -> None:
+        """Транзиентный сбой отклика: pending (retry), после лимита — failed."""
+        async with AsyncSessionLocal() as s2:
+            error_repo = ResponseErrorRepository(s2)
+            attempts = await error_repo.count_for_vacancy(
+                self.account_id, v_id, error_type=error_type
+            )
+            await error_repo.add(
+                self.account_id, v_id, details,
+                error_type=error_type, commit=False,
+            )
+            # pending → reclaim через PENDING_TTL_MINUTES;
+            # после MAX_RESPONSE_ATTEMPTS — терминальный failed,
+            # чтобы «отравленная» вакансия не крутилась бесконечно.
+            if attempts + 1 < settings.MAX_RESPONSE_ATTEMPTS:
+                retry_status = PENDING_STATUS
+            else:
+                retry_status = ResponseStatus.FAILED.value
+            await VacancyRepository(s2).mark_responded(
+                self.account_id, v_id, status=retry_status, commit=False
+            )
+            await s2.commit()
+        self.log.warning(
+            f"🔁 вакансия {v_id}: попытка {attempts + 1}/"
+            f"{settings.MAX_RESPONSE_ATTEMPTS}, статус {retry_status}"
+        )
+        await self._log_response(v_id, v_title, v_url, retry_status, details)
+
     async def _do_response(self, daily_limit: int, today):
         """
         Отклик на одну вакансию.
@@ -499,50 +530,38 @@ class AccountWorker:
         message = generate_message(self.template, context)
 
         try:
-            response_status = await self.response_service.respond_to_vacancy(
+            result = await self.response_service.respond_to_vacancy(
                 v_url, self.resume_id, message, self.context
             )
         except Exception as e:
             self.log.exception("exception during response")
-            async with AsyncSessionLocal() as s2:
-                error_repo = ResponseErrorRepository(s2)
-                attempts = await error_repo.count_for_vacancy(
-                    self.account_id, v_id, error_type='exception'
-                )
-                await error_repo.add(
-                    self.account_id, v_id, str(e),
-                    error_type='exception', commit=False,
-                )
-                # pending → reclaim через PENDING_TTL_MINUTES;
-                # после MAX_RESPONSE_ATTEMPTS — терминальный failed,
-                # чтобы «отравленная» вакансия не крутилась бесконечно.
-                if attempts + 1 < settings.MAX_RESPONSE_ATTEMPTS:
-                    retry_status = PENDING_STATUS
-                else:
-                    retry_status = ResponseStatus.FAILED.value
-                await VacancyRepository(s2).mark_responded(
-                    self.account_id, v_id, status=retry_status, commit=False
-                )
-                await s2.commit()
-            self.log.warning(
-                f"🔁 вакансия {v_id}: попытка {attempts + 1}/"
-                f"{settings.MAX_RESPONSE_ATTEMPTS}, статус {retry_status}"
+            await self._handle_transient_failure(
+                v_id, v_title, v_url, error_type='exception', details=str(e)
             )
-            await self._log_response(v_id, v_title, v_url, retry_status, str(e))
             return
 
+        if result.transient:
+            self.log.warning(
+                f"🔁 transient failure на {v_id}: {result.details}"
+            )
+            await self._handle_transient_failure(
+                v_id, v_title, v_url,
+                error_type=result.error_type or 'exception',
+                details=result.details,
+            )
+            return
+
+        response_status = result.status
         if response_status != ResponseStatus.AUTH_REQUIRED:
             self.auth_failures = 0
 
         # ============================================================
         # ТРАНЗАКЦИЯ 2: записать результат — один commit на отклик
         # ============================================================
-        status_value = getattr(response_status, "value", str(response_status))
-        original_status = status_value
-        known = {s.value for s in ResponseStatus}
-        if status_value not in known:
-            self.log.error(f"❓ неизвестный статус отклика: {status_value!r}")
-            status_value = ResponseStatus.FAILED.value
+        status_value = response_status.value
+        if result.raw_status and result.raw_status != status_value:
+            self.log.error(f"❓ неизвестный статус отклика: {result.raw_status!r}")
+        effects = outcome_effects(status_value, raw_status=result.raw_status)
 
         new_done = None
         async with AsyncSessionLocal() as s3:
@@ -550,39 +569,19 @@ class AccountWorker:
             error_repo = ResponseErrorRepository(s3)
             state_repo = AccountStateRepository(s3)
 
-            if status_value in SUCCESS_STATUSES:
+            if effects.increment_used:
                 await vacancy_repo.increment_used_count(v_id, commit=False)
+            if effects.increment_done:
                 new_done = await state_repo.increment_done(
                     self.account_id, today, commit=False
                 )
-            elif status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
-                # Исход неизвестен, но действие, скорее всего, совершено —
-                # расходуем дневную квоту, не закрывая вакансию для других.
-                new_done = await state_repo.increment_done(
-                    self.account_id, today, commit=False
-                )
+            if effects.error_type is not None:
                 await error_repo.add(
                     self.account_id, v_id,
-                    "нет маркера успеха: результат отклика неизвестен",
-                    error_type='outcome_unknown', commit=False,
+                    effects.error_text or effects.error_type,
+                    error_type=effects.error_type, commit=False,
                 )
-            elif status_value == ResponseStatus.FAILED.value:
-                if original_status != ResponseStatus.FAILED.value:
-                    error_text = f"unknown status: {original_status!r}"
-                    error_type = 'unknown_status'
-                else:
-                    error_text = "response_failed"
-                    error_type = 'response_failed'
-                await error_repo.add(
-                    self.account_id, v_id, error_text,
-                    error_type=error_type, commit=False,
-                )
-            elif status_value == ResponseStatus.AUTH_REQUIRED.value:
-                await error_repo.add(
-                    self.account_id, v_id, "auth_required: cookies expired",
-                    error_type='auth', commit=False,
-                )
-            elif status_value == ResponseStatus.ARCHIVED.value:
+            if effects.deactivate_vacancy:
                 await s3.execute(
                     sa_update(Vacancy).where(Vacancy.hh_id == v_id)
                     .values(is_actual=False)

@@ -8,6 +8,7 @@ from playwright.async_api import BrowserContext
 
 from app.config import settings
 from app.hh_client.interfaces import IResponseService
+from app.hh_client.response_result import ResponseResult
 from app.hh_client.response_status import ResponseStatus
 
 logger = logging.getLogger(__name__)
@@ -69,7 +70,16 @@ OTHER_COUNTRY_CANCEL_SELECTORS = [
 ]
 
 
+class TransientResponseError(Exception):
+    """Сбой исполнения отклика (Playwright/страница), а не терминальный исход.
+
+    Поднимается из _respond_to_vacancy вместо return 'failed', чтобы воркер
+    мог применить политику повторов (pending до MAX_RESPONSE_ATTEMPTS).
+    """
+
+
 class HHResponseService(IResponseService):
+    _last_debug_screenshot: str | None = None
 
     # ---------- Служебные ----------
 
@@ -185,6 +195,7 @@ class HHResponseService(IResponseService):
                 full_page=False,
                 timeout=5000,
             )
+            self._last_debug_screenshot = str(debug_dir / f"{ts}_{tag}.png")
         except Exception as e:
             logger.warning(f"Screenshot не сохранился: {e}")
 
@@ -464,14 +475,35 @@ class HHResponseService(IResponseService):
 
     async def respond_to_vacancy(
             self, vacancy_url: str, resume_id: str, message: str, context: BrowserContext
-    ) -> ResponseStatus:
-        """Отклик на вакансию. Возвращает типизированный статус."""
-        raw = await self._respond_to_vacancy(vacancy_url, resume_id, message, context)
+    ) -> ResponseResult:
+        """Отклик на вакансию. Возвращает статус вместе с контекстом попытки."""
+        self._last_debug_screenshot = None
         try:
-            return ResponseStatus(raw)
+            raw = await self._respond_to_vacancy(vacancy_url, resume_id, message, context)
+        except TransientResponseError as e:
+            logger.error("❌ Транзиентный сбой отклика: %s", e)
+            return ResponseResult(
+                status=ResponseStatus.FAILED,
+                error_type="exception",
+                details=str(e),
+                transient=True,
+                screenshot=self._last_debug_screenshot,
+            )
+        try:
+            status = ResponseStatus(raw)
         except ValueError:
             logger.error("❌ Неизвестный статус отклика: %r", raw)
-            return ResponseStatus.FAILED
+            return ResponseResult(
+                status=ResponseStatus.FAILED,
+                raw_status=raw,
+                error_type="unknown_status",
+                details=f"unknown status: {raw!r}",
+                screenshot=self._last_debug_screenshot,
+            )
+        return ResponseResult(
+            status=status,
+            screenshot=self._last_debug_screenshot,
+        )
 
     async def _respond_to_vacancy(
             self, vacancy_url: str, resume_id: str, message: str, context: BrowserContext
@@ -480,7 +512,7 @@ class HHResponseService(IResponseService):
             page = await asyncio.wait_for(context.new_page(), timeout=15)
         except asyncio.TimeoutError:
             logger.error("❌ Таймаут context.new_page() — Chromium мёртв")
-            return 'failed'
+            raise TransientResponseError("timeout context.new_page()") from None
         try:
             logger.info(f"➡️ Переход: {vacancy_url}")
             await page.goto(vacancy_url, wait_until="domcontentloaded", timeout=60000)
@@ -672,6 +704,8 @@ class HHResponseService(IResponseService):
 
         except Exception as e:
             logger.error(f"💥 Ошибка при отклике на {vacancy_url}: {e}")
-            return 'failed'
+            # Не терминальный failed: пусть воркер повторит в пределах
+            # MAX_RESPONSE_ATTEMPTS (pending → reclaim по TTL).
+            raise TransientResponseError(str(e)) from e
         finally:
             await page.close()

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.hh_client.response_result import ResponseResult
 from app.hh_client.response_status import ResponseStatus
 from app.scheduler.account_worker import AccountWorker
 
@@ -96,7 +97,7 @@ async def test_do_response_writes_single_final_status(
     mocker.patch.object(worker, "_log_response", AsyncMock())
     mocker.patch.object(worker, "_interruptible_sleep", AsyncMock())
     worker.response_service.respond_to_vacancy = AsyncMock(
-        return_value=ResponseStatus(status)
+        return_value=ResponseResult(status=ResponseStatus(status))
     )
 
     await worker._do_response(10, date.today())
@@ -201,10 +202,76 @@ async def test_transaction_rolls_back_when_increment_fails(worker, mocker, fake_
     mocker.patch("app.scheduler.account_worker.AccountStateRepository")
     mocker.patch.object(worker, "_log_response", AsyncMock())
     worker.response_service.respond_to_vacancy = AsyncMock(
-        return_value=ResponseStatus.SUCCESS
+        return_value=ResponseResult(status=ResponseStatus.SUCCESS)
     )
 
     with pytest.raises(RuntimeError):
         await worker._do_response(10, date.today())
 
     fake_session.commit.assert_not_awaited()
+
+
+async def test_unknown_raw_status_recorded_with_original_value(worker, mocker, fake_session):
+    """Сервис вернул статус вне enum → failed + unknown_status с исходным значением."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch("app.scheduler.account_worker.AccountStateRepository")
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(
+            status=ResponseStatus.FAILED,
+            raw_status="some_future_status",
+            error_type="unknown_status",
+        )
+    )
+
+    await worker._do_response(10, date.today())
+
+    err_repo.add.assert_awaited_once()
+    assert err_repo.add.await_args.kwargs["error_type"] == "unknown_status"
+    assert "some_future_status" in err_repo.add.await_args.args[2]
+    last = vac_repo.mark_responded.await_args
+    assert last.kwargs["status"] == ResponseStatus.FAILED.value
+
+
+async def test_transient_result_retries_as_pending(worker, mocker, fake_session):
+    """Transient-результат сервиса (сбой Playwright) → pending, не терминальный failed."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    err_repo.count_for_vacancy.return_value = 0
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(
+            status=ResponseStatus.FAILED,
+            error_type="exception",
+            details="browser crashed",
+            transient=True,
+        )
+    )
+
+    await worker._do_response(10, date.today())
+
+    last = vac_repo.mark_responded.await_args
+    assert last.kwargs["status"] == "pending"
+    assert err_repo.add.await_args.kwargs["error_type"] == "exception"
+    fake_session.commit.assert_awaited_once()

@@ -1,0 +1,65 @@
+# app/scheduler/response_outcome.py
+"""Чистое отображение статуса отклика в побочные эффекты транзакции записи.
+
+Выделено из AccountWorker._do_response, чтобы политику (квоты, used_count,
+типы ошибок) можно было тестировать без Playwright и БД.
+"""
+from dataclasses import dataclass
+from typing import Optional
+
+from app.hh_client.response_status import (
+    SUCCESS_STATUSES,
+    ResponseStatus,
+)
+
+
+@dataclass(frozen=True)
+class OutcomeEffects:
+    increment_used: bool = False
+    increment_done: bool = False
+    error_type: Optional[str] = None
+    error_text: Optional[str] = None
+    deactivate_vacancy: bool = False
+
+
+def outcome_effects(
+    status_value: str,
+    raw_status: Optional[str] = None,
+) -> OutcomeEffects:
+    """Какие записи сделать в транзакции результата отклика.
+
+    outcome_unknown: дневная квота расходуется (done_count++), но вакансия
+    для других аккаунтов не закрывается (used_count не трогаем) — это
+    осознанное решение, см. docs/OPS.md.
+    """
+    if status_value in SUCCESS_STATUSES:
+        return OutcomeEffects(increment_used=True, increment_done=True)
+
+    if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
+        return OutcomeEffects(
+            increment_done=True,
+            error_type="outcome_unknown",
+            error_text="нет маркера успеха: результат отклика неизвестен",
+        )
+
+    if status_value == ResponseStatus.FAILED.value:
+        if raw_status and raw_status != ResponseStatus.FAILED.value:
+            return OutcomeEffects(
+                error_type="unknown_status",
+                error_text=f"unknown status: {raw_status!r}",
+            )
+        return OutcomeEffects(
+            error_type="response_failed",
+            error_text="response_failed",
+        )
+
+    if status_value == ResponseStatus.AUTH_REQUIRED.value:
+        return OutcomeEffects(
+            error_type="auth",
+            error_text="auth_required: cookies expired",
+        )
+
+    if status_value == ResponseStatus.ARCHIVED.value:
+        return OutcomeEffects(deactivate_vacancy=True)
+
+    return OutcomeEffects()
