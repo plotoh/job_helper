@@ -1,6 +1,6 @@
 # app/scheduler/daily_planner.py
 import random
-from typing import List, Dict
+from typing import Dict, List
 
 from app.config import settings
 

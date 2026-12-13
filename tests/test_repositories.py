@@ -1,10 +1,11 @@
 # tests/test_repositories.py
+from datetime import date, datetime
+
 import pytest
-from datetime import date, datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import Account, Vacancy, AccountDailyState, ResponseError
+from app.db.models import Account, Vacancy
 from app.db.repositories.account_state_repo import AccountStateRepository
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository

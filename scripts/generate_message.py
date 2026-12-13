@@ -8,16 +8,15 @@
     {Хорошего дня|Удачного дня|Всего наилучшего|С уважением|С наилучшими пожеланиями}{!|.}
 """
 
-import os
-import sys
 import argparse
+import sys
 from pathlib import Path
 
 # Добавляем корень проекта в sys.path, чтобы импортировать модули app
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.hh_client.message_generator import generate_message
+from app.hh_client.message_generator import generate_message  # noqa: E402
 
 
 def load_template(template_path: Path) -> str:

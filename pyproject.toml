@@ -1,0 +1,53 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [
+    ".venv",
+    "venv",
+    "migrations/versions",
+    "app/bot",          # легаси: собирается отдельным образом, вне CI
+    "scripts/test_respond.py",
+    "scripts/test_respond_one.py",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+# E712: сравнения Column == True/False — идиома SQLAlchemy, не ошибка.
+ignore = ["E501", "E712"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = false
+# Legacy declarative-модели (`Column(...)`) типизируют атрибуты инстанса как
+# `Column[T]`, из-за чего mypy ругается на присваивания и аргументы. Полный
+# переход на `Mapped[T]` — отдельный этап; пока глушим только эти коды, чтобы
+# CI ловил реальные ошибки (имена, импорты, вызовы).
+disable_error_code = [
+    "assignment",
+    "arg-type",
+    "union-attr",
+    "var-annotated",
+    "return-value",
+    "prop-decorator",  # pydantic: @computed_field поверх @property
+]
+exclude = [
+    "^\\.venv/",
+    "^app/bot/",
+    "^app/db/models\\.py$",  # legacy declarative-модели
+    "^migrations/",
+    "^tests/",
+    "^scripts/",
+]
+
+[[tool.mypy.overrides]]
+module = ["app.db.models"]
+# Legacy declarative-модели: `Base` не тип для mypy, `Column(...)` — не Mapped.
+ignore_errors = true
+
+[[tool.mypy.overrides]]
+module = ["playwright.*", "aiogram.*", "pytest_mock.*"]
+ignore_missing_imports = true

@@ -1,18 +1,17 @@
 # app/db/repositories/vacancy_repo.py
 import logging
-from datetime import datetime, timedelta
-from typing import Optional
+from datetime import timedelta
 
 from sqlalchemy import (
     and_,
+    func,
     literal_column,
+    not_,
     or_,
     select,
     update,
-    func,
-    select as sa_select,
-    not_,
 )
+from sqlalchemy import select as sa_select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings

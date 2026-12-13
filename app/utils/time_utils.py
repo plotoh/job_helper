@@ -1,5 +1,5 @@
-from datetime import datetime, date, time, timezone
 import zoneinfo
+from datetime import date, datetime, time, timezone
 
 MSK_TZ = zoneinfo.ZoneInfo("Europe/Moscow")
 UTC = timezone.utc

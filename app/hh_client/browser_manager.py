@@ -1,9 +1,8 @@
 # app/hh_client/browser_manager.py
-import asyncio
 import logging
-from typing import Optional, Union, List, Dict
+from typing import List, Optional, Union
 
-from playwright.async_api import async_playwright, Browser, BrowserContext
+from playwright.async_api import Browser, BrowserContext, async_playwright
 
 from app.config import settings
 from app.hh_client.cookie_loader import load_cookies_full

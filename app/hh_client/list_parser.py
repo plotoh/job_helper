@@ -1,8 +1,8 @@
 # app/hh_client/list_parser.py
 import asyncio
 import logging
-from typing import List, Dict
-from playwright.async_api import BrowserContext, TimeoutError as PlaywrightTimeoutError
+
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from app.hh_client.interfaces import IVacancyListParser
 

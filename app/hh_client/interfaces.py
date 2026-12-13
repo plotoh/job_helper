@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List
+
 from playwright.async_api import BrowserContext
 
 from app.hh_client.response_status import ResponseStatus

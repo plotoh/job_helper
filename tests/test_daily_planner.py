@@ -1,7 +1,6 @@
 # tests/test_daily_planner.py
-import pytest
 from app.config import settings
-from app.scheduler.daily_planner import generate_pauses, generate_daily_limit
+from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
 
 
 def test_generate_daily_limit():

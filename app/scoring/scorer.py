@@ -1,7 +1,7 @@
 # app/scoring/scorer.py
 import logging
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Any, Dict, Optional
 
 from app.utils.time_utils import as_utc_naive, utc_now_naive
 

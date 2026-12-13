@@ -1,7 +1,9 @@
 from datetime import date
-from typing import Optional, List, Dict, Any
-from sqlalchemy import select, update, and_, DateTime, func
+from typing import Any, Dict, Optional
+
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.db.models import AccountDailyState
 
 # Sentinel для различения "не передано" и "передано None"

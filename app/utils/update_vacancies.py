@@ -1,5 +1,6 @@
 import asyncio
 import logging
+
 from sqlalchemy import select
 
 from app.config import settings

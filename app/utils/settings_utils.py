@@ -1,6 +1,7 @@
+from sqlalchemy import select
+
 from app.db import AsyncSessionLocal
 from app.db.models import Setting
-from sqlalchemy import select
 
 
 async def get_setting(key: str, default: str = None) -> str:

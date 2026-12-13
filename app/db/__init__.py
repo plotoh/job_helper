@@ -1,22 +1,23 @@
 # app/db/__init__.py
+from app.db.repositories.account_repo import AccountRepository
+from app.db.repositories.account_state_repo import AccountStateRepository
+from app.db.repositories.parsing_progress_repo import ParsingProgressRepository
+from app.db.repositories.response_error_repo import ResponseErrorRepository
+from app.db.repositories.vacancy_repo import VacancyRepository
+
 from .database import AsyncSessionLocal, init_db
 from .models import (
-    Base,
-    Vacancy,
     Account,
-    AccountVacancy,
-    ResponseError,
     AccountDailyState,
+    AccountVacancy,
+    Base,
+    FilteredOutVacancy,
     ParsingLog,
     ParsingProgress,
-    FilteredOutVacancy,
+    ResponseError,
     Setting,
+    Vacancy,
 )
-from app.db.repositories.vacancy_repo import VacancyRepository
-from app.db.repositories.account_state_repo import AccountStateRepository
-from app.db.repositories.account_repo import AccountRepository
-from app.db.repositories.response_error_repo import ResponseErrorRepository
-from app.db.repositories.parsing_progress_repo import ParsingProgressRepository
 
 __all__ = [
     "AsyncSessionLocal",

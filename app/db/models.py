@@ -1,7 +1,19 @@
 # app/db/models.py
 
-from sqlalchemy import Column, String, Integer, Boolean, DateTime, ForeignKey, JSON, Date, Enum, UniqueConstraint, \
-    BigInteger, Text, Index
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.sql import func
 

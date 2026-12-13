@@ -1,9 +1,9 @@
 # app/db/database.py
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.db.models import Setting
 from app.config import settings
+from app.db.models import Setting
 
 engine = create_async_engine(str(settings.database_dsn), echo=False)
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)

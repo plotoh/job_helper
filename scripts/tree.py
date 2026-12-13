@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 from typing import List, Set
 
-
 # ============ Игнор-лист ============
 IGNORE_PATTERNS = {
     # Python-кэш и окружения
@@ -144,7 +143,6 @@ class IgnoreChecker:
     def should_ignore(self, rel_path: Path) -> bool:
         rel_str = str(rel_path).replace("\\", "/")
         rel_name = rel_path.name
-        rel_suffix = rel_path.suffix.lower()
 
         for suffix in self.suffix_patterns:
             if rel_name.endswith(suffix):
@@ -292,7 +290,7 @@ def main():
     if args.full_content or args.content_only:
         if not args.content_only:
             print(f"\n{'#' * 78}")
-            print(f"# СОДЕРЖИМОЕ ФАЙЛОВ")
+            print("# СОДЕРЖИМОЕ ФАЙЛОВ")
             print(f"{'#' * 78}")
         dump_contents(root, checker, root, root.name)
 

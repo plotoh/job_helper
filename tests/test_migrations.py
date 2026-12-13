@@ -12,9 +12,21 @@ BASELINE = Path("migrations/versions/0001_baseline.py")
 
 def test_revision_chain_is_linear():
     script = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert script.get_heads() == ["0003_indexes"]
-    revisions = [rev.revision for rev in script.walk_revisions()]
-    assert revisions == ["0003_indexes", "0002_msk_to_utc", "0001_baseline"]
+    heads = script.get_heads()
+    assert len(heads) == 1, f"несколько head-ревизий: {heads}"
+
+    seen = []
+    revision = script.get_revision(heads[0])
+    while revision is not None:
+        assert not isinstance(revision.down_revision, tuple), "merge-ревизия"
+        seen.append(revision.revision)
+        revision = (
+            script.get_revision(revision.down_revision)
+            if revision.down_revision else None
+        )
+
+    assert seen[-1] == "0001_baseline"
+    assert len(seen) == len(set(seen))
 
 
 def test_baseline_covers_all_tables():
