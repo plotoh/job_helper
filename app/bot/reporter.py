@@ -1,6 +1,6 @@
 import logging
 from datetime import datetime, timedelta
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, or_
 from app.db.database import AsyncSessionLocal
 from app.db.models import (
     AccountDailyState,
@@ -60,7 +60,17 @@ async def get_accounts_stats() -> list:
 
             errors = await session.execute(
                 select(func.count(ResponseError.id))
-                .where(and_(ResponseError.account_id == acc.id, ResponseError.created_at >= hour_ago_naive))
+                .where(
+                    and_(
+                        ResponseError.account_id == acc.id,
+                        ResponseError.created_at >= hour_ago_naive,
+                        # outcome_unknown считается отдельно в `unknown`
+                        or_(
+                            ResponseError.error_type.is_(None),
+                            ResponseError.error_type != 'outcome_unknown',
+                        ),
+                    )
+                )
             )
             error_count = errors.scalar() or 0
 

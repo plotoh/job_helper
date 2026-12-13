@@ -5,9 +5,10 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
-from sqlalchemy import asc, desc, func, select
+from sqlalchemy import asc, desc, func, or_, select
 
 from app.config import settings
 from app.db import (
@@ -15,25 +16,33 @@ from app.db import (
     AccountDailyState,
     AccountVacancy,
     AsyncSessionLocal,
+    ParsingLog,
     ResponseError,
     Vacancy,
 )
 from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import AccountStateRepository
 from app.db.repositories.search_filter_repo import SearchFilterRepository
-from app.db.models import SearchFilter
 from app.hh_client.response_status import SUCCESS_STATUSES
+from app.utils.proxy_utils import normalize_proxy_server
 from app.utils.settings_utils import get_setting, set_setting
 from app.utils.time_utils import (
     as_utc_naive,
     msk_day_start_utc_naive,
     msk_now,
     to_msk,
+    utc_now_naive,
 )
-from app.utils.proxy_utils import normalize_proxy_server
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# `outcome_unknown` — не ошибка, а отдельная категория (у неё свой счётчик).
+# NULL-типы тоже ошибки, поэтому нужен `is_(None)`, а не просто `!=`.
+_NOT_UNKNOWN_ERROR = or_(
+    ResponseError.error_type.is_(None),
+    ResponseError.error_type != 'outcome_unknown',
+)
 
 app = FastAPI(title="HH Parser Dashboard")
 templates = Jinja2Templates(directory="app/web/templates")
@@ -399,7 +408,10 @@ async def api_stats():
 
         errors_today_total = (await session.execute(
             select(func.count(ResponseError.id))
-            .where(ResponseError.created_at >= start_of_day)
+            .where(
+                ResponseError.created_at >= start_of_day,
+                _NOT_UNKNOWN_ERROR,
+            )
         )).scalar() or 0
 
         accounts = await AccountRepository(session).list_all()
@@ -439,6 +451,7 @@ async def api_stats():
                 .where(
                     ResponseError.account_id == acc.id,
                     ResponseError.created_at >= start_of_day,
+                    _NOT_UNKNOWN_ERROR,
                 )
             )).scalar() or 0
 
@@ -470,6 +483,82 @@ async def api_stats():
             "errors_today": errors_today_total,
             "accounts": accounts_data,
         }
+
+
+# ---------- API: вакансии ----------
+@app.get("/metrics")
+async def metrics():
+    """Минимальные метрики в формате Prometheus (без внешних зависимостей)."""
+    now = utc_now_naive()
+    today = msk_now().date()
+    start_of_day = msk_day_start_utc_naive(today)
+    hour_ago = now - timedelta(hours=1)
+
+    async with AsyncSessionLocal() as session:
+        accounts_total = (await session.execute(
+            select(func.count(Account.id))
+        )).scalar() or 0
+        vacancies_actual = (await session.execute(
+            select(func.count(Vacancy.hh_id)).where(Vacancy.is_actual == True)
+        )).scalar() or 0
+
+        responses_success = (await session.execute(
+            select(func.count(AccountVacancy.hh_id)).where(
+                AccountVacancy.response_date >= start_of_day,
+                AccountVacancy.response_status.in_(SUCCESS_STATUSES),
+            )
+        )).scalar() or 0
+
+        responses_unknown = (await session.execute(
+            select(func.count(AccountVacancy.hh_id)).where(
+                AccountVacancy.response_date >= start_of_day,
+                AccountVacancy.response_status == 'outcome_unknown',
+            )
+        )).scalar() or 0
+
+        errors_last_hour = (await session.execute(
+            select(func.count(ResponseError.id)).where(
+                ResponseError.created_at >= hour_ago,
+                _NOT_UNKNOWN_ERROR,
+            )
+        )).scalar() or 0
+
+        auth_errors_last_hour = (await session.execute(
+            select(func.count(ResponseError.id)).where(
+                ResponseError.created_at >= hour_ago,
+                ResponseError.error_type == 'auth',
+            )
+        )).scalar() or 0
+
+        last_parsing = (await session.execute(
+            select(func.max(ParsingLog.finished_at))
+        )).scalar()
+        if last_parsing is None:
+            last_parsing = (await session.execute(
+                select(func.max(ParsingLog.started_at))
+            )).scalar()
+        parsing_age = (
+            max(0.0, (now - last_parsing).total_seconds())
+            if last_parsing else -1.0
+        )
+
+    lines = [
+        "# HELP hhparser_accounts_total Количество аккаунтов",
+        "# TYPE hhparser_accounts_total gauge",
+        f"hhparser_accounts_total {accounts_total}",
+        "# TYPE hhparser_vacancies_actual gauge",
+        f"hhparser_vacancies_actual {vacancies_actual}",
+        "# TYPE hhparser_responses_today gauge",
+        f'hhparser_responses_today{{outcome="success"}} {responses_success}',
+        f'hhparser_responses_today{{outcome="unknown"}} {responses_unknown}',
+        "# TYPE hhparser_response_errors_last_hour gauge",
+        f"hhparser_response_errors_last_hour {errors_last_hour}",
+        "# TYPE hhparser_auth_errors_last_hour gauge",
+        f"hhparser_auth_errors_last_hour {auth_errors_last_hour}",
+        "# TYPE hhparser_last_parsing_age_seconds gauge",
+        f"hhparser_last_parsing_age_seconds {parsing_age:.0f}",
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n")
 
 
 # ---------- API: вакансии ----------
