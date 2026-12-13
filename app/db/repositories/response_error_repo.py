@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict
-from sqlalchemy import select, func, and_, update
+from typing import Dict, List, Optional
+
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.db.models import ResponseError, Vacancy
 
 
@@ -34,6 +36,23 @@ class ResponseErrorRepository:
         )
         result = await self.session.execute(stmt)
         return result.scalar()
+
+    async def count_for_vacancy(
+            self,
+            account_id: int,
+            vacancy_id: str,
+            error_type: Optional[str] = None,
+    ) -> int:
+        """Сколько раз уже падали на этой паре (account, vacancy)."""
+        conditions = [
+            ResponseError.account_id == account_id,
+            ResponseError.vacancy_id == vacancy_id,
+        ]
+        if error_type is not None:
+            conditions.append(ResponseError.error_type == error_type)
+        stmt = select(func.count(ResponseError.id)).where(and_(*conditions))
+        result = await self.session.execute(stmt)
+        return result.scalar() or 0
 
     async def get_unreported_errors(self, account_id: int) -> List[Dict]:
         stmt = (

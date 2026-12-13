@@ -18,16 +18,20 @@ from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 from app.hh_client.hh_response import HHResponseService
 from app.hh_client.message_generator import generate_message
-from app.hh_client.response_status import ResponseStatus, SUCCESS_STATUSES
+from app.hh_client.response_status import (
+    PENDING_STATUS,
+    SUCCESS_STATUSES,
+    ResponseStatus,
+)
 from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
 from app.utils.proxy_utils import build_proxy_dict
 from app.utils.settings_utils import (
-    get_setting,
+    effective_settings,
     get_include_junior,
     get_include_senior,
-    effective_settings,
+    get_setting,
 )
-from app.utils.time_utils import msk_now, MSK_TZ, utc_now_naive
+from app.utils.time_utils import MSK_TZ, msk_now, utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +42,7 @@ def setup_account_logger(account_id: int) -> logging.Logger:
     if acc_logger.handlers:
         return acc_logger
 
-    acc_logger.setLevel(logging.DEBUG)
+    acc_logger.setLevel(getattr(logging, settings.LOG_LEVEL, logging.INFO))
     acc_logger.propagate = True
 
     log_dir = Path(settings.LOGS_DIR) / "accounts"
@@ -403,6 +407,7 @@ class AccountWorker:
             "auth_required": "🔐",
             "vacancy_archived": "📦",
             "outcome_unknown": "❔",
+            "pending": "🔁",
         }.get(status, "❓")
 
         log_dir = Path(settings.LOGS_DIR) / "responses"
@@ -500,15 +505,30 @@ class AccountWorker:
         except Exception as e:
             self.log.exception("exception during response")
             async with AsyncSessionLocal() as s2:
-                await ResponseErrorRepository(s2).add(
+                error_repo = ResponseErrorRepository(s2)
+                attempts = await error_repo.count_for_vacancy(
+                    self.account_id, v_id, error_type='exception'
+                )
+                await error_repo.add(
                     self.account_id, v_id, str(e),
                     error_type='exception', commit=False,
                 )
+                # pending → reclaim через PENDING_TTL_MINUTES;
+                # после MAX_RESPONSE_ATTEMPTS — терминальный failed,
+                # чтобы «отравленная» вакансия не крутилась бесконечно.
+                if attempts + 1 < settings.MAX_RESPONSE_ATTEMPTS:
+                    retry_status = PENDING_STATUS
+                else:
+                    retry_status = ResponseStatus.FAILED.value
                 await VacancyRepository(s2).mark_responded(
-                    self.account_id, v_id, status="failed", commit=False
+                    self.account_id, v_id, status=retry_status, commit=False
                 )
                 await s2.commit()
-            await self._log_response(v_id, v_title, v_url, 'failed', str(e))
+            self.log.warning(
+                f"🔁 вакансия {v_id}: попытка {attempts + 1}/"
+                f"{settings.MAX_RESPONSE_ATTEMPTS}, статус {retry_status}"
+            )
+            await self._log_response(v_id, v_title, v_url, retry_status, str(e))
             return
 
         if response_status != ResponseStatus.AUTH_REQUIRED:
@@ -518,6 +538,7 @@ class AccountWorker:
         # ТРАНЗАКЦИЯ 2: записать результат — один commit на отклик
         # ============================================================
         status_value = getattr(response_status, "value", str(response_status))
+        original_status = status_value
         known = {s.value for s in ResponseStatus}
         if status_value not in known:
             self.log.error(f"❓ неизвестный статус отклика: {status_value!r}")
@@ -535,15 +556,26 @@ class AccountWorker:
                     self.account_id, today, commit=False
                 )
             elif status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
+                # Исход неизвестен, но действие, скорее всего, совершено —
+                # расходуем дневную квоту, не закрывая вакансию для других.
+                new_done = await state_repo.increment_done(
+                    self.account_id, today, commit=False
+                )
                 await error_repo.add(
                     self.account_id, v_id,
                     "нет маркера успеха: результат отклика неизвестен",
                     error_type='outcome_unknown', commit=False,
                 )
             elif status_value == ResponseStatus.FAILED.value:
+                if original_status != ResponseStatus.FAILED.value:
+                    error_text = f"unknown status: {original_status!r}"
+                    error_type = 'unknown_status'
+                else:
+                    error_text = "response_failed"
+                    error_type = 'response_failed'
                 await error_repo.add(
-                    self.account_id, v_id, "response_failed",
-                    error_type='response_failed', commit=False,
+                    self.account_id, v_id, error_text,
+                    error_type=error_type, commit=False,
                 )
             elif status_value == ResponseStatus.AUTH_REQUIRED.value:
                 await error_repo.add(

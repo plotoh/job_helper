@@ -1,6 +1,7 @@
-from typing import Optional, List
+from typing import Optional
+
+from pydantic import PostgresDsn, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import PostgresDsn, computed_field, Field
 
 
 class Settings(BaseSettings):
@@ -68,14 +69,20 @@ class Settings(BaseSettings):
     MAX_USES_PER_VACANCY: int = 2
     ERROR_REPORT_HOUR: int = 19
     ERROR_REPORT_MINUTE: int = 0
-    REJECTED_LOGS_DIR: str = "logs"
+    # Пусто = писать rejected-логи в LOGS_DIR (не разъезжается при смене каталога).
+    REJECTED_LOGS_DIR: str = ""
     RESPONSES_ARCHIVE_DIR: str = "../job_helper_responses_logs"
     PENDING_TTL_MINUTES: int = 15
+    # Сколько раз пробуем отклик, если Playwright упал с исключением.
+    MAX_RESPONSE_ATTEMPTS: int = 3
 
     # Логирование и ретеншен
-    LOG_LEVEL: str = "DEBUG"
+    LOG_LEVEL: str = "INFO"
+    LOG_JSON: bool = False  # true — структурные JSON-логи (для сборщиков)
     LOGS_DIR: str = "logs"
-    LOG_MAX_AGE_DAYS: int = 21
+    LOG_MAX_AGE_DAYS: int = 21  # fallback для категорий без своего TTL
+    LOG_DEBUG_MAX_AGE_DAYS: int = 7
+    LOG_RESPONSES_MAX_AGE_DAYS: int = 90
     LOG_MAX_TOTAL_BYTES: int = 1024 ** 3  # 1 ГБ
     HEARTBEAT_FILE: str = "logs/heartbeat"
     HEARTBEAT_MAX_AGE: int = 120

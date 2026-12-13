@@ -1,7 +1,8 @@
 # tests/test_account_worker.py
-import pytest
 from datetime import date, time
 from unittest.mock import AsyncMock
+
+import pytest
 
 from app.hh_client.response_status import ResponseStatus
 from app.scheduler.account_worker import AccountWorker
@@ -104,6 +105,10 @@ async def test_do_response_writes_single_final_status(
     if counted:
         state_repo.increment_done.assert_awaited_once()
         vac_repo.increment_used_count.assert_awaited_once()
+    elif status == ResponseStatus.OUTCOME_UNKNOWN.value:
+        # Исход неизвестен: квоту расходуем, вакансию для других не закрываем.
+        state_repo.increment_done.assert_awaited_once()
+        vac_repo.increment_used_count.assert_not_called()
     else:
         state_repo.increment_done.assert_not_called()
         vac_repo.increment_used_count.assert_not_called()
@@ -116,3 +121,90 @@ async def test_do_response_writes_single_final_status(
     assert final_calls[0].kwargs["status"] == status
     # Результат пишется без собственного commit — коммит один, в _do_response.
     assert final_calls[0].kwargs["commit"] is False
+
+
+async def test_exception_retries_vacancy_until_limit(worker, mocker, fake_session):
+    """Exception из Playwright → pending (retry), а не терминальный failed."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    err_repo.count_for_vacancy.return_value = 0
+    state_repo = mocker.AsyncMock()
+
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        side_effect=RuntimeError("browser crashed")
+    )
+
+    await worker._do_response(10, date.today())
+
+    err_repo.count_for_vacancy.assert_awaited_once()
+    err_repo.add.assert_awaited_once()
+    assert err_repo.add.await_args.kwargs["error_type"] == "exception"
+    last = vac_repo.mark_responded.await_args
+    assert last.kwargs["status"] == "pending"
+    assert last.kwargs["commit"] is False
+    # ошибка и статус пишутся одним commit
+    fake_session.commit.assert_awaited_once()
+
+
+async def test_exception_becomes_failed_after_max_attempts(worker, mocker, fake_session):
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    err_repo.count_for_vacancy.return_value = 10
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        side_effect=RuntimeError("browser crashed")
+    )
+
+    await worker._do_response(10, date.today())
+
+    last = vac_repo.mark_responded.await_args
+    assert last.kwargs["status"] == ResponseStatus.FAILED.value
+    assert last.kwargs["commit"] is False
+
+
+async def test_transaction_rolls_back_when_increment_fails(worker, mocker, fake_session):
+    """Сбой внутри транзакции → commit не вызывается, исключение не глотается."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    vac_repo.increment_used_count.side_effect = RuntimeError("db down")
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch("app.scheduler.account_worker.ResponseErrorRepository")
+    mocker.patch("app.scheduler.account_worker.AccountStateRepository")
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseStatus.SUCCESS
+    )
+
+    with pytest.raises(RuntimeError):
+        await worker._do_response(10, date.today())
+
+    fake_session.commit.assert_not_awaited()
