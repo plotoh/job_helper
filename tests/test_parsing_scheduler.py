@@ -4,7 +4,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.config import settings
 from app.scheduler.parsing_scheduler import ParsingScheduler
+from app.utils.time_utils import MSK_TZ
 
 
 class _FakeSession:
@@ -39,3 +41,77 @@ async def test_daily_limit_stops_before_fetch(scheduler, mocker):
     fetch.assert_not_awaited()
     # лог parsing_log не создаётся — второй commit не должен произойти
     session.commit.assert_not_awaited()
+
+
+def test_categorize_marks_categories(scheduler):
+    vacancies = [
+        {"id": "1", "title": "Python Developer", "url": "https://hh.ru/vacancy/1"},
+        {"id": "2", "title": "Java Developer", "url": "https://hh.ru/vacancy/2"},
+    ]
+
+    result = scheduler._categorize(vacancies)
+
+    assert result[0]["category"] == "regular"
+    assert result[1]["category"] == "reject"
+
+
+async def test_parse_details_merges_and_filters_failures(scheduler, mocker):
+    scheduler.detail_parser.parse = AsyncMock(
+        side_effect=[{"salary": "100 000"}, RuntimeError("detail page down")]
+    )
+    scheduler.scorer.compute = mocker.Mock(return_value=42)
+    to_parse = [
+        {"id": "1", "title": "Python Developer", "url": "u1", "category": "regular"},
+        {"id": "2", "title": "Python Backend", "url": "u2", "category": "regular"},
+    ]
+
+    result = await scheduler._parse_details(to_parse)
+
+    assert len(result) == 1
+    assert result[0]["salary"] == "100 000"
+    assert result[0]["score"] == 42
+    assert result[0]["level"] == "regular"
+
+
+async def test_save_vacancies_counts_inserted(scheduler, mocker, tmp_path):
+    session = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.parsing_scheduler.AsyncSessionLocal",
+        side_effect=lambda: _FakeSession(session),
+    )
+    repo = mocker.AsyncMock()
+    repo.save_if_not_exists = AsyncMock(side_effect=[True, False])
+    mocker.patch(
+        "app.scheduler.parsing_scheduler.VacancyRepository", return_value=repo
+    )
+
+    saved = await scheduler._save_vacancies([{"id": "1"}, {"id": "2"}])
+
+    assert saved == 1
+    session.commit.assert_awaited_once()
+
+
+async def test_save_rejected_writes_file(scheduler, mocker, monkeypatch, tmp_path):
+    session = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.parsing_scheduler.AsyncSessionLocal",
+        side_effect=lambda: _FakeSession(session),
+    )
+    monkeypatch.setattr(settings, "REJECTED_LOGS_DIR", str(tmp_path), raising=False)
+
+    await scheduler._save_rejected(
+        [{"id": "9", "title": "Java Developer", "url": "https://hh.ru/vacancy/9"}]
+    )
+
+    files = list(tmp_path.glob("rejected_*.txt"))
+    assert len(files) == 1
+    assert "Java Developer" in files[0].read_text(encoding="utf-8")
+    session.commit.assert_awaited_once()
+
+
+def test_seconds_until_next_check():
+    from datetime import datetime
+
+    now = datetime(2026, 1, 1, 10, 0, tzinfo=MSK_TZ)
+    # До завтра 00:05 МСК — 14 часов 5 минут.
+    assert ParsingScheduler._seconds_until_next_check(now) == 14 * 3600 + 5 * 60

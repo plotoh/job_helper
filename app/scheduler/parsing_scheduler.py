@@ -60,6 +60,104 @@ class ParsingScheduler:
             logger.warning(f"Не удалось получить активный фильтр: {e}")
         return settings.HH_SEARCH_URL
 
+    # ---------- Общий пайплайн страницы ----------
+    # list → categorize → save rejected → detail+score → save → progress.
+    # Используется и окнами по расписанию (_run_parsing), и force_parse;
+    # различия между ними — только параметры вызовов (логирование категорий,
+    # сохранение rejected, запись в parsing_log).
+
+    def _categorize(
+        self, vacancies_list: list, *, log_counts: bool = False, page: int | None = None
+    ) -> list:
+        all_vacancies = []
+        for vac in vacancies_list:
+            category = self.filter_service.categorize(vac['title'])
+            vac['category'] = category
+            all_vacancies.append(vac)
+        if log_counts:
+            counts = {
+                level: sum(1 for v in all_vacancies if v['category'] == level)
+                for level in ('regular', 'junior', 'senior', 'reject')
+            }
+            logger.info(
+                f"Page {page}: regular={counts['regular']}, junior={counts['junior']}, "
+                f"senior={counts['senior']}, rejected={counts['reject']}"
+            )
+        return all_vacancies
+
+    async def _save_rejected(self, rejected: list) -> None:
+        if not rejected:
+            return
+        async with AsyncSessionLocal() as session:
+            for vac in rejected:
+                stmt = pg_insert(FilteredOutVacancy).values(
+                    hh_id=vac['id'],
+                    title=vac['title'],
+                    url=vac['url'],
+                    filter_reason='filtered out by criteria'
+                ).on_conflict_do_nothing(index_elements=['hh_id'])
+                await session.execute(stmt)
+            await session.commit()
+        log_dir = (
+            Path(settings.REJECTED_LOGS_DIR)
+            if settings.REJECTED_LOGS_DIR
+            else Path(settings.LOGS_DIR) / "rejected"
+        )
+        log_dir.mkdir(parents=True, exist_ok=True)
+        today_str = msk_now().strftime("%Y-%m-%d")
+        log_file = log_dir / f"rejected_{today_str}.txt"
+        with open(log_file, "a", encoding="utf-8") as f:
+            for vac in rejected:
+                f.write(f"{vac['title']} | {vac['url']}\n")
+        logger.info(f"Appended {len(rejected)} rejected vacancies to {log_file}")
+
+    async def _parse_details(self, to_parse: list) -> list:
+        semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT)
+
+        async def parse_one(vac):
+            async with semaphore:
+                logger.debug(f"🔍 Парсинг вакансии {vac['id']} - {vac['title']}")
+                try:
+                    details = await self.detail_parser.parse(vac['url'], self.context)
+                    vacancy_data = {**vac, **details}
+                    # Вычисляем скор
+                    vacancy_data['score'] = self.scorer.compute(vacancy_data)
+                    # Устанавливаем уровень (из категории)
+                    vacancy_data['level'] = vac['category']
+                    logger.info(
+                        f"Vacancy {vac['id']} (\"{vac['title']}\") "
+                        f"score: {vacancy_data['score']}, level: {vacancy_data['level']}"
+                    )
+                    return vacancy_data
+                except Exception as e:
+                    logger.error(f"❌ Ошибка парсинга {vac['id']}: {e}", exc_info=True)
+                    return None
+
+        results = await asyncio.gather(*[parse_one(v) for v in to_parse])
+        return [r for r in results if r is not None]
+
+    async def _save_vacancies(self, successful: list) -> int:
+        saved_this_page = 0
+        async with AsyncSessionLocal() as session:
+            repo = VacancyRepository(session)
+            for vac in successful:
+                inserted = await repo.save_if_not_exists(vac, commit=False)
+                if inserted:
+                    saved_this_page += 1
+            await session.commit()
+        return saved_this_page
+
+    async def _update_progress(self, search_url: str, page: int) -> None:
+        async with AsyncSessionLocal() as session:
+            await ParsingProgressRepository(session).update_last_page(search_url, page)
+
+    @staticmethod
+    def _seconds_until_next_check(now: datetime) -> float:
+        """Секунды от `now` до завтрашних 00:05 МСК (пересчитывать при каждом вызове)."""
+        tomorrow = now.date() + timedelta(days=1)
+        next_check = datetime.combine(tomorrow, time(0, 5)).replace(tzinfo=MSK_TZ)
+        return (next_check - now).total_seconds()
+
     async def _interruptible_sleep(self, seconds: float):
         """Спит с проверкой stop_event каждые 10 секунд."""
         end_time = asyncio.get_running_loop().time() + seconds
@@ -91,51 +189,17 @@ class ParsingScheduler:
                     logger.info(f"Нет вакансий на странице {page}, остановка")
                     break
 
-                # Категоризация, фильтрация, парсинг – копируем логику из _run_parsing
-                all_vacancies = []
-                for vac in vacancies_list:
-                    category = self.filter_service.categorize(vac['title'])
-                    vac['category'] = category
-                    all_vacancies.append(vac)
-
-                # Отбрасываем rejected
+                # Общий пайплайн страницы, но без сохранения rejected
+                # и без записи в parsing_log (force_parse — вне окна).
+                all_vacancies = self._categorize(vacancies_list)
                 to_parse = [v for v in all_vacancies if v['category'] != 'reject']
                 if not to_parse:
                     continue
 
-                # Парсим детали
-                semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT)
-
-                async def parse_one(vac):
-                    async with semaphore:
-                        try:
-                            details = await self.detail_parser.parse(vac['url'], self.context)
-                            vacancy_data = {**vac, **details}
-                            score = self.scorer.compute(vacancy_data)
-                            vacancy_data['score'] = score
-                            vacancy_data['level'] = vac['category']
-                            return vacancy_data
-                        except Exception as e:
-                            logger.error(f"Ошибка парсинга {vac['id']}: {e}")
-                            return None
-
-                tasks = [parse_one(v) for v in to_parse]
-                results = await asyncio.gather(*tasks)
-                successful = [r for r in results if r is not None]
-
-                # Сохраняем
-                saved_this_page = 0
-                async with AsyncSessionLocal() as session:
-                    repo = VacancyRepository(session)
-                    for vac in successful:
-                        inserted = await repo.save_if_not_exists(vac, commit=False)
-                        if inserted:
-                            saved_this_page += 1
-                    await session.commit()
-                    # Обновляем прогресс (чтобы в следующий раз начать со следующей страницы)
-                    progress_repo = ParsingProgressRepository(session)
-                    await progress_repo.update_last_page(search_url, page)
-                    total_saved += saved_this_page
+                successful = await self._parse_details(to_parse)
+                saved_this_page = await self._save_vacancies(successful)
+                await self._update_progress(search_url, page)
+                total_saved += saved_this_page
                 logger.info(f"Принудительно: страница {page} сохранено {saved_this_page} вакансий")
 
             logger.info(f"✅ Принудительный парсинг завершён, сохранено {total_saved} вакансий")
@@ -145,8 +209,10 @@ class ParsingScheduler:
     async def run(self):
         try:
             while not self.stop_event.is_set():
-                now = msk_now()
                 for idx, (sh, sm, eh, em) in enumerate(PARSING_WINDOWS):
+                    # now пересчитываем на каждое окно: после сна или
+                    # парсинга значение начала цикла устаревает.
+                    now = msk_now()
                     window_start = time(sh, sm)
                     window_end = time(eh, em)
                     if now.time() > window_end:
@@ -197,11 +263,14 @@ class ParsingScheduler:
 
                     await self._run_parsing(idx)
 
-                tomorrow = now.date() + timedelta(days=1)
-                next_check = datetime.combine(tomorrow, time(0, 5)).replace(tzinfo=MSK_TZ)
-                sleep_seconds = (next_check - now).total_seconds()
+                # Пересчитываем «сейчас» после окон, иначе сон до завтра
+                # завышается на длительность уже прошедшего парсинга.
+                now = msk_now()
+                sleep_seconds = self._seconds_until_next_check(now)
                 if sleep_seconds > 0:
-                    logger.info(f"Parsing scheduler: next check at {next_check}")
+                    logger.info(
+                        f"Parsing scheduler: next check in {sleep_seconds / 3600:.1f} h"
+                    )
                     await self._interruptible_sleep(sleep_seconds)
         except asyncio.CancelledError:
             logger.info("Parsing scheduler cancelled")
@@ -265,95 +334,30 @@ class ParsingScheduler:
                     logger.info(f"No vacancies found on page {next_page}, stopping further pages.")
                     break
 
-                # Категоризируем все вакансии и добавляем поле category
-                all_vacancies = []
-                for vac in vacancies_list:
-                    category = self.filter_service.categorize(vac['title'])
-                    vac['category'] = category
-                    all_vacancies.append(vac)
-
-                # Логируем статистику по категориям
-                regular_count = sum(1 for v in all_vacancies if v['category'] == 'regular')
-                junior_count = sum(1 for v in all_vacancies if v['category'] == 'junior')
-                senior_count = sum(1 for v in all_vacancies if v['category'] == 'senior')
-                rejected_count = sum(1 for v in all_vacancies if v['category'] == 'reject')
-                logger.info(
-                    f"Page {next_page}: regular={regular_count}, junior={junior_count}, "
-                    f"senior={senior_count}, rejected={rejected_count}"
+                # Категоризируем все вакансии (regular/junior/senior/reject)
+                all_vacancies = self._categorize(
+                    vacancies_list, log_counts=True, page=next_page
                 )
 
                 # Сохраняем rejected отдельно (в таблицу и файл)
                 rejected = [v for v in all_vacancies if v['category'] == 'reject']
-                if rejected:
-                    async with AsyncSessionLocal() as session:
-                        for vac in rejected:
-                            stmt = pg_insert(FilteredOutVacancy).values(
-                                hh_id=vac['id'],
-                                title=vac['title'],
-                                url=vac['url'],
-                                filter_reason='filtered out by criteria'
-                            ).on_conflict_do_nothing(index_elements=['hh_id'])
-                            await session.execute(stmt)
-                        await session.commit()
-                    log_dir = (
-                        Path(settings.REJECTED_LOGS_DIR)
-                        if settings.REJECTED_LOGS_DIR
-                        else Path(settings.LOGS_DIR) / "rejected"
-                    )
-                    log_dir.mkdir(parents=True, exist_ok=True)
-                    today_str = msk_now().strftime("%Y-%m-%d")
-                    log_file = log_dir / f"rejected_{today_str}.txt"
-                    with open(log_file, "a", encoding="utf-8") as f:
-                        for vac in rejected:
-                            f.write(f"{vac['title']} | {vac['url']}\n")
-                    logger.info(f"Appended {len(rejected)} rejected vacancies to {log_file}")
+                await self._save_rejected(rejected)
 
-                # Оставляем только те, что не rejected (regular, junior, senior)
+                # Оставляем только те, что не rejected (regular, junior, senior).
+                # NB: если страница целиком rejected, прогресс по ней не двигаем —
+                # поведение сохранено как в legacy-логике.
                 to_parse = [v for v in all_vacancies if v['category'] != 'reject']
                 if not to_parse:
                     logger.info("No non-rejected vacancies to parse on this page.")
                     continue
 
-                # Парсим все оставшиеся вакансии
-                semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT)
+                successful = await self._parse_details(to_parse)
+                saved_this_page = await self._save_vacancies(successful)
+                logger.info(f"Page {next_page}: saved {saved_this_page} new vacancies")
+                total_saved += saved_this_page
 
-                async def parse_one(vac):
-                    async with semaphore:
-                        logger.debug(f"🔍 Парсинг вакансии {vac['id']} - {vac['title']}")
-                        try:
-                            details = await self.detail_parser.parse(vac['url'], self.context)
-                            vacancy_data = {**vac, **details}
-                            # Вычисляем скор
-                            score = self.scorer.compute(vacancy_data)
-                            vacancy_data['score'] = score
-                            # Устанавливаем уровень (из категории)
-                            level = vac['category']  # 'regular', 'junior', 'senior'
-                            vacancy_data['level'] = level
-                            logger.info(f"Vacancy {vac['id']} (\"{vac['title']}\") score: {score}, level: {level}")
-                            return vacancy_data
-                        except Exception as e:
-                            logger.error(f"❌ Ошибка парсинга {vac['id']}: {e}", exc_info=True)
-                            return None
-
-                tasks = [parse_one(v) for v in to_parse]
-                results = await asyncio.gather(*tasks)
-                successful = [r for r in results if r is not None]
-
-                saved_this_page = 0
-                async with AsyncSessionLocal() as session:
-                    repo = VacancyRepository(session)
-                    for vac in successful:
-                        inserted = await repo.save_if_not_exists(vac, commit=False)
-                        if inserted:
-                            saved_this_page += 1
-                    await session.commit()
-                    logger.info(f"Page {next_page}: saved {saved_this_page} new vacancies")
-                    total_saved += saved_this_page
-
-                async with AsyncSessionLocal() as session:
-                    progress_repo = ParsingProgressRepository(session)
-                    await progress_repo.update_last_page(search_url, next_page)
-                    pages_processed += 1
+                await self._update_progress(search_url, next_page)
+                pages_processed += 1
 
             # Обновляем лог
             async with AsyncSessionLocal() as session:
