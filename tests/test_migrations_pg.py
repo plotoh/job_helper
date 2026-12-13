@@ -155,6 +155,89 @@ def test_msk_conversion_shifts_historical_values(alembic_cfg):
     assert abs(float(hours)) < 0.1, f"сдвиг не применён: {hours} ч"
 
 
+def _run_migrate_subprocess():
+    """Запуск настоящего app.db.migrate отдельным процессом на тестовой БД."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(_dsn())
+    env = os.environ.copy()
+    env.pop("DB_DSN", None)
+    env.update({
+        "DB_HOST": parts.hostname or "localhost",
+        "DB_PORT": str(parts.port or 5432),
+        "DB_NAME": parts.path.lstrip("/"),
+        "DB_USER": parts.username or "",
+        "DB_PASSWORD": parts.password or "",
+    })
+    repo_root = Path(__file__).resolve().parents[1]
+    return subprocess.run(
+        [sys.executable, "-m", "app.db.migrate"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+
+def test_migrate_stamps_head_for_create_all_schema(alembic_cfg):
+    """Схема от create_all актуальными моделями: migrate штампует head, без дублей."""
+    asyncio.run(_reset_schema())
+
+    async def _create_all():
+        eng = create_async_engine(URL)
+        try:
+            async with eng.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_create_all())
+
+    result = _run_migrate_subprocess()
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    script = ScriptDirectory.from_config(alembic_cfg)
+    assert asyncio.run(_scalar("SELECT version_num FROM alembic_version")) \
+        == script.get_current_head()
+    assert asyncio.run(_table_column_diffs()) == []
+
+
+def test_migrate_stamps_baseline_and_converts_historical_msk(alembic_cfg):
+    """Схема снимка 0001 без alembic_version: migrate ставит baseline и конвертирует MSK."""
+    asyncio.run(_reset_schema())
+    command.upgrade(alembic_cfg, "0001_baseline")
+    asyncio.run(_execute("DROP TABLE alembic_version"))
+
+    # Историческая запись в MSK-naive: +3 часа к текущему UTC.
+    asyncio.run(_execute(
+        """
+        INSERT INTO parsing_log (window_index, started_at, status)
+        VALUES (0, (now() AT TIME ZONE 'UTC') + INTERVAL '3 hours', 'success')
+        """
+    ))
+
+    result = _run_migrate_subprocess()
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    script = ScriptDirectory.from_config(alembic_cfg)
+    assert asyncio.run(_scalar("SELECT version_num FROM alembic_version")) \
+        == script.get_current_head()
+
+    hours = asyncio.run(_scalar(
+        """
+        SELECT EXTRACT(EPOCH FROM (
+            started_at - (now() AT TIME ZONE 'UTC')
+        )) / 3600.0
+        FROM parsing_log ORDER BY id DESC LIMIT 1
+        """
+    ))
+    assert abs(float(hours)) < 0.1, f"сдвиг не применён: {hours} ч"
+
+
 def test_downgrade_to_base_drops_schema(alembic_cfg):
     asyncio.run(_reset_schema())
     command.upgrade(alembic_cfg, "head")

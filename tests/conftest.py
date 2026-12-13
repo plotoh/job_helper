@@ -32,6 +32,10 @@ def pytest_collection_modifyitems(config, items):
 async def engine():
     engine = create_async_engine(TEST_DATABASE_URL, echo=False)
     async with engine.begin() as conn:
+        # На PostgreSQL БД общая между тестами (в отличие от sqlite :memory:),
+        # без очистки данные (аккаунты с id=1 и т.п.) перетекают между тестами.
+        if TEST_DATABASE_URL.startswith("postgresql"):
+            await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
     yield engine
     await engine.dispose()
