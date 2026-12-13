@@ -3,16 +3,16 @@ services:
     image: postgres:17-alpine
     container_name: hhparser_db
     environment:
-      POSTGRES_USER: user
-      POSTGRES_PASSWORD: pass
-      POSTGRES_DB: hhparser
+      POSTGRES_USER: ${DB_USER:?DB_USER не задан в .env}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD не задан в .env}
+      POSTGRES_DB: ${DB_NAME:-hhparser}
       # Детерминированный now(): func.now() должен писать UTC.
       TZ: UTC
     volumes:
       - pgdata:/var/lib/postgresql/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U user -d hhparser"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-postgres}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -31,9 +31,6 @@ services:
     environment:
       DB_HOST: postgres
       DB_PORT: 5432
-      DB_NAME: hhparser
-      DB_USER: user
-      DB_PASSWORD: pass
       LOGS_DIR: /app/logs
       LOG_LEVEL: INFO
 
@@ -61,9 +58,6 @@ services:
       TZ: Europe/Moscow
       DB_HOST: postgres
       DB_PORT: 5432
-      DB_NAME: hhparser
-      DB_USER: user
-      DB_PASSWORD: pass
       TG_USERNAME: ${TG_USERNAME}
       HH_SEARCH_URL: ${HH_SEARCH_URL}
       VACANCY_TTL_DAYS: ${VACANCY_TTL_DAYS}
@@ -115,9 +109,6 @@ services:
     environment:
       DB_HOST: postgres
       DB_PORT: 5432
-      DB_NAME: hhparser
-      DB_USER: user
-      DB_PASSWORD: pass
       TZ: Europe/Moscow
       LOGS_DIR: /app/logs
       LOG_LEVEL: INFO

@@ -5,7 +5,6 @@ alembic~=1.16.0
 pydantic~=2.12.5
 pydantic-settings
 python-dotenv
-aiogram~=3.26.0
 fastapi==0.115.0
 uvicorn[standard]==0.30.0
 jinja2==3.1.4

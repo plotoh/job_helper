@@ -14,6 +14,7 @@ from alembic.config import Config
 from sqlalchemy import inspect
 
 from app.db.database import engine
+from app.db.models import Base
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +23,24 @@ BASELINE_REVISION = "0001_baseline"
 
 async def _needs_baseline_stamp() -> bool:
     async with engine.connect() as conn:
-        has_schema = await conn.run_sync(
-            lambda sync_conn: inspect(sync_conn).has_table("vacancies")
+        tables = set(await conn.run_sync(
+            lambda sync_conn: inspect(sync_conn).get_table_names()
+        ))
+
+    if "alembic_version" in tables:
+        return False
+    if not tables:
+        return False  # пустая БД — `upgrade head` создаст схему с нуля
+
+    missing = set(Base.metadata.tables) - tables
+    if missing:
+        # Частично созданная схема: штамповать baseline нельзя — миграции
+        # попытаются создать уже существующие таблицы/колонки.
+        raise RuntimeError(
+            "Схема не пустая, но в ней нет таблиц: "
+            f"{', '.join(sorted(missing))}. Нужна ручная проверка/восстановление."
         )
-        has_version = await conn.run_sync(
-            lambda sync_conn: inspect(sync_conn).has_table("alembic_version")
-        )
-    return has_schema and not has_version
+    return True
 
 
 def main() -> None:

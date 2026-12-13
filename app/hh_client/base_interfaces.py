@@ -9,5 +9,5 @@ class IVacancyFilter(ABC):
 
 class IVacancyRepository(ABC):
     @abstractmethod
-    async def save_if_not_exists(self, vacancy: dict) -> bool:
+    async def save_if_not_exists(self, vacancy: dict, commit: bool = True) -> bool:
         pass

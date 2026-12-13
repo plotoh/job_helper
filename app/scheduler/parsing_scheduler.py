@@ -3,19 +3,18 @@ import logging
 import random
 from datetime import datetime, time, timedelta
 from pathlib import Path
-from typing import List
 
 from playwright.async_api import BrowserContext
-from sqlalchemy import select, and_, func
+from sqlalchemy import and_, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import settings
 from app.db import (
-    ParsingProgressRepository,
     AsyncSessionLocal,
-    ParsingLog,
-    VacancyRepository,
     FilteredOutVacancy,
+    ParsingLog,
+    ParsingProgressRepository,
+    VacancyRepository,
 )
 from app.db.repositories.search_filter_repo import SearchFilterRepository
 from app.hh_client.detail_parser import HHVacancyDetailParser
@@ -23,11 +22,11 @@ from app.hh_client.list_parser import HHVacancyListParser
 from app.hh_client.vacancy_filter import VacancyFilter
 from app.scoring.scorer import VacancyScorer
 from app.utils.time_utils import (
-    msk_now,
     MSK_TZ,
-    utc_now_naive,
     as_utc_naive,
     msk_day_start_utc_naive,
+    msk_now,
+    utc_now_naive,
 )
 
 logger = logging.getLogger(__name__)
@@ -296,8 +295,12 @@ class ParsingScheduler:
                             ).on_conflict_do_nothing(index_elements=['hh_id'])
                             await session.execute(stmt)
                         await session.commit()
-                    log_dir = Path(settings.REJECTED_LOGS_DIR)
-                    log_dir.mkdir(exist_ok=True)
+                    log_dir = (
+                        Path(settings.REJECTED_LOGS_DIR)
+                        if settings.REJECTED_LOGS_DIR
+                        else Path(settings.LOGS_DIR) / "rejected"
+                    )
+                    log_dir.mkdir(parents=True, exist_ok=True)
                     today_str = msk_now().strftime("%Y-%m-%d")
                     log_file = log_dir / f"rejected_{today_str}.txt"
                     with open(log_file, "a", encoding="utf-8") as f:

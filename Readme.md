@@ -65,7 +65,8 @@ cd hhparser
 
 ### 2. Настройка переменных окружения
 
-Скопируйте `.env.example` в `.env` (если есть) или создайте `.env` со следующими минимальными параметрами:
+Скопируйте `.env.example` в `.env` и заполните значения. Минимально нужны
+`DB_USER` / `DB_PASSWORD` (их же использует `postgres` в compose):
 
 ```env
 # База данных
@@ -114,6 +115,17 @@ docker-compose up -d --build
 (`python -m app.db.migrate`). Для существующей БД, созданной старым
 `create_all`, мигратор сам ставит baseline-штамп. Подробности, ротация
 пароля и откат — в [`docs/DEPLOY.md`](docs/DEPLOY.md).
+
+Локальный запуск без Docker (после установки `requirements.txt`):
+
+```bash
+python -m app.db.migrate   # схема/обновления
+python -m app.scheduler.worker
+```
+
+Telegram-бот — легаси: он не входит в `requirements.txt`, собирается
+отдельным `Dockerfile.bot` из `requirements-bot.txt` и по умолчанию выключен
+(`BOT_ENABLED=false`, сервис закомментирован в compose).
 
 Все даты в БД хранятся в **naive UTC**, в МСК конвертируются только на
 границах (UI, логи, бизнес-день). PostgreSQL запускается с `TZ=UTC`, чтобы

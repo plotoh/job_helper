@@ -85,9 +85,49 @@ docker compose up -d
 
 ## Секреты
 
-Сервисы читают `.env` через `env_file`. В `docker-compose.yaml` остаются
-только явные переопределения (`DB_HOST=postgres`, `DB_USER=user`), потому что
-`.env` может использоваться и локально, вне compose.
+Единственный источник креденшалов — `.env` (шаблон: `.env.example`).
+`docker-compose.yaml` подставляет их в `postgres` через
+`${DB_USER}` / `${DB_PASSWORD}` с обязательной проверкой: если переменная не
+задана, compose завершится с ошибкой, а не поднимется с пустым паролем.
+
+```yaml
+POSTGRES_USER: ${DB_USER:?DB_USER не задан в .env}
+POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD не задан в .env}
+```
+
+Если том `pgdata` был создан другим пользователем (например, старым
+`POSTGRES_USER=postgres`), новый `POSTGRES_USER` не пересоздаст роль.
+Варианты:
+
+```bash
+# A. Создать роль вручную
+docker compose exec postgres psql -U postgres \
+  -c "CREATE ROLE user LOGIN PASSWORD 'pass';"
+docker compose exec postgres psql -U postgres \
+  -c "GRANT ALL PRIVILEGES ON DATABASE hhparser TO user;"
+
+# B. Пересоздать том (УДАЛИТ все данные — только если дамп не нужен)
+docker compose down -v
+```
+
+## Ограничения миграции `0002`
+
+- В offline-режиме (`alembic upgrade head --sql`) проверить данные нельзя:
+  `UPDATE ... - INTERVAL '3 hours'` выполняется безусловно. Не применяйте
+  сгенерированный SQL руками к БД, где время уже UTC.
+- Fallback-детект «MSK по `parsing_log`» срабатывает, только если в
+  `parsing_log` есть запись из будущего (> now()+1 ч). Если откликов нет,
+  а парсинг давно не запускался, старые MSK-времена могут остаться +3 ч.
+  Проверяйте `scripts/check_tz_mix.sql` перед и после миграции.
+- `downgrade` (`+3 hours`) допустим только сразу после `upgrade`, пока
+  приложение не писало новые UTC-строки.
+
+Диагностика смешанного времени:
+
+```bash
+docker compose exec -T postgres psql -U user -d hhparser \
+  -f /dev/stdin < scripts/check_tz_mix.sql
+```
 
 ## Откат
 

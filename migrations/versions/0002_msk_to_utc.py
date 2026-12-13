@@ -76,7 +76,10 @@ def upgrade() -> None:
 
     bind = op.get_bind()
     tz = bind.execute(sa.text("SHOW timezone")).scalar()
-    if str(tz).upper() != "UTC":
+    # Разные установки Postgres называют UTC по-разному.
+    if str(tz).strip().upper() not in {
+        "UTC", "ETC/UTC", "GMT", "ETC/GMT", "UCT", "ETC/UCT", "ZULU"
+    }:
         raise RuntimeError(
             f"Ожидается timezone=UTC у PostgreSQL, получено {tz!r}. "
             "Иначе func.now() писал не UTC и конверсия небезопасна."

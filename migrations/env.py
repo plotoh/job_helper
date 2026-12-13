@@ -18,9 +18,14 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def _database_url() -> str:
+    """URL из конфига (для тестов/pg-режима) или из настроек приложения."""
+    return config.get_main_option("sqlalchemy.url") or str(settings.database_dsn)
+
+
 def run_migrations_offline() -> None:
     context.configure(
-        url=str(settings.database_dsn),
+        url=_database_url(),
         target_metadata=target_metadata,
         literal_binds=True,
         compare_type=True,
@@ -42,7 +47,7 @@ def do_run_migrations(connection) -> None:
 
 async def run_async_migrations() -> None:
     connectable = create_async_engine(
-        str(settings.database_dsn), poolclass=pool.NullPool
+        _database_url(), poolclass=pool.NullPool
     )
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)
