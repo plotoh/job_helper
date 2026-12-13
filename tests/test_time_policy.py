@@ -35,6 +35,11 @@ def test_to_msk_adds_three_hours():
     assert to_msk(datetime(2026, 11, 29, 9, 0)).utcoffset() == timedelta(hours=3)
 
 
+def test_to_msk_isoformat_has_moscow_offset():
+    # /api/stats отдаёт строки: фронтенд должен видеть +03:00, а не naive.
+    assert to_msk(datetime(2026, 11, 29, 9, 0)).isoformat().endswith("+03:00")
+
+
 def test_msk_now_is_aware():
     assert msk_now().tzinfo is not None
 

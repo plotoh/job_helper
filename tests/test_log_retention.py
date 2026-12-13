@@ -110,3 +110,38 @@ def test_missing_dir_is_noop(tmp_path):
     result = prune_logs(tmp_path / "nope")
 
     assert result == {"removed": 0, "freed": 0, "archived": 0}
+
+
+def test_category_ttl_applies_per_directory(tmp_path):
+    root = tmp_path / "logs"
+    debug_old = _make_file(root / "debug" / "old.html", age_days=10)
+    debug_fresh = _make_file(root / "debug" / "fresh.html", age_days=1)
+    other_old = _make_file(root / "worker.log.1", age_days=10)
+
+    prune_logs(
+        root,
+        max_age_days=21,
+        category_max_age_days={"debug": 7},
+    )
+
+    assert not debug_old.exists()      # 10 > 7
+    assert debug_fresh.exists()        # 1 < 7
+    assert other_old.exists()          # 10 < 21 (default)
+
+
+def test_responses_category_ttl_controls_archive(tmp_path):
+    root = tmp_path / "logs"
+    archive = tmp_path / "archive"
+    src = _make_file(
+        root / "responses" / "responses_2026-01-05.txt", age_days=30
+    )
+
+    result = prune_logs(
+        root,
+        archive_responses_dir=archive,
+        max_age_days=21,
+        category_max_age_days={"responses": 90},
+    )
+
+    assert src.exists()
+    assert result["archived"] == 0

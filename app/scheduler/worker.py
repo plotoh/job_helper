@@ -3,7 +3,6 @@ import asyncio
 import logging
 import signal
 from datetime import datetime, time, timedelta
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from app.config import settings
@@ -15,38 +14,15 @@ from app.scheduler.account_worker import AccountWorker
 from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
 from app.scheduler.healthcheck import HEARTBEAT_FILE
 from app.scheduler.parsing_scheduler import ParsingScheduler
-from app.utils.settings_utils import get_setting, set_setting, effective_settings
 from app.utils.log_retention import prune_logs
+from app.utils.logging_setup import setup_logging as _setup_logging
 from app.utils.proxy_utils import build_proxy_dict
-from app.utils.time_utils import msk_now, MSK_TZ, msk_today
+from app.utils.settings_utils import effective_settings, get_setting, set_setting
+from app.utils.time_utils import MSK_TZ, msk_now, msk_today
 
 
 def setup_logging():
-    log_level = getattr(logging, settings.LOG_LEVEL, logging.INFO)
-    log_format = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-
-    root_logger = logging.getLogger()
-    for handler in root_logger.handlers[:]:
-        root_logger.removeHandler(handler)
-
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(log_level)
-    console_handler.setFormatter(logging.Formatter(log_format))
-    root_logger.addHandler(console_handler)
-
-    log_dir = Path(settings.LOGS_DIR)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    file_handler = RotatingFileHandler(
-        str(log_dir / "worker.log"),
-        maxBytes=10 * 1024 * 1024,
-        backupCount=5,
-        encoding='utf-8',
-    )
-    file_handler.setLevel(log_level)
-    file_handler.setFormatter(logging.Formatter(log_format))
-    root_logger.addHandler(file_handler)
-
-    root_logger.setLevel(log_level)
+    _setup_logging(Path(settings.LOGS_DIR) / "worker.log")
     logging.getLogger(__name__).info(
         "Логирование настроено: stdout + %s/worker.log", settings.LOGS_DIR
     )
@@ -307,6 +283,12 @@ class Worker:
                     archive_responses_dir=settings.RESPONSES_ARCHIVE_DIR,
                     max_age_days=settings.LOG_MAX_AGE_DAYS,
                     max_total_bytes=settings.LOG_MAX_TOTAL_BYTES,
+                    category_max_age_days={
+                        "debug": settings.LOG_DEBUG_MAX_AGE_DAYS,
+                        "responses": settings.LOG_RESPONSES_MAX_AGE_DAYS,
+                        "tests": settings.LOG_MAX_AGE_DAYS,
+                        "rejected": settings.LOG_MAX_AGE_DAYS,
+                    },
                 )
                 logger.info("Логи: %s", result)
             except Exception:

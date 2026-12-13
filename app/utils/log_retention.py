@@ -15,6 +15,7 @@ MAX_TOTAL_BYTES = 1024 ** 3  # 1 ГБ
 # heartbeat обновляется каждые 30 секунд и тоже не должен попасть под ретеншен
 _ACTIVE_NAMES = {"worker.log", "heartbeat"}
 _RESPONSES_RE = re.compile(r"^responses_(\d{4}-\d{2}-\d{2})\.txt$")
+_KNOWN_CATEGORIES = {"debug", "responses", "tests", "rejected"}
 
 
 def _is_active(path: Path, root: Path) -> bool:
@@ -104,29 +105,42 @@ def _trim_priority(item: tuple[Path, os.stat_result]) -> tuple[int, float]:
     return (0 if "debug" in path.parts else 1, st.st_mtime)
 
 
+def _category(path: Path, root: Path) -> str:
+    """Категория по первому сегменту: debug/responses/tests/rejected."""
+    rel = path.relative_to(root).as_posix()
+    first = rel.split("/", 1)[0]
+    return first if first in _KNOWN_CATEGORIES else "default"
+
+
 def prune_logs(
     logs_dir: str | Path = "logs",
     archive_responses_dir: str | Path | None = None,
     max_age_days: int = MAX_AGE_DAYS,
     max_total_bytes: int = MAX_TOTAL_BYTES,
+    category_max_age_days: dict[str, int] | None = None,
 ) -> dict[str, int]:
     root = Path(logs_dir)
     result = {"removed": 0, "freed": 0, "archived": 0}
     if not root.exists():
         return result
 
-    if archive_responses_dir:
-        result["archived"] = archive_responses(
-            root / "responses", archive_responses_dir, max_age_days
-        )["moved"]
+    ttl_by_category = category_max_age_days or {}
 
-    cutoff = time.time() - max_age_days * 86400
+    def _cutoff(path: Path) -> float:
+        ttl = ttl_by_category.get(_category(path, root), max_age_days)
+        return time.time() - ttl * 86400
+
+    if archive_responses_dir:
+        responses_ttl = ttl_by_category.get("responses", max_age_days)
+        result["archived"] = archive_responses(
+            root / "responses", archive_responses_dir, responses_ttl
+        )["moved"]
 
     for path, st in _snapshot(root):
         # responses/ не удаляем никогда: либо архивируем, либо оставляем как есть.
         if path.parent.name == "responses":
             continue
-        if st.st_mtime < cutoff:
+        if st.st_mtime < _cutoff(path):
             freed = _unlink(path, st)
             if freed >= 0:
                 result["removed"] += 1
