@@ -9,7 +9,8 @@ class ResponseErrorRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    async def add(self, account_id: int, vacancy_id: str, error_text: str, error_type: Optional[str] = None):
+    async def add(self, account_id: int, vacancy_id: str, error_text: str,
+                  error_type: Optional[str] = None, commit: bool = True):
         error = ResponseError(
             account_id=account_id,
             vacancy_id=vacancy_id,
@@ -17,7 +18,8 @@ class ResponseErrorRepository:
             error_type=error_type
         )
         self.session.add(error)
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
         return error
 
     async def count_for_account_last_hour(self, account_id: int, now: datetime) -> int:

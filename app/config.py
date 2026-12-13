@@ -69,9 +69,16 @@ class Settings(BaseSettings):
     ERROR_REPORT_HOUR: int = 19
     ERROR_REPORT_MINUTE: int = 0
     REJECTED_LOGS_DIR: str = "logs"
+    RESPONSES_ARCHIVE_DIR: str = "../job_helper_responses_logs"
+    PENDING_TTL_MINUTES: int = 15
 
-    # Логирование
+    # Логирование и ретеншен
     LOG_LEVEL: str = "DEBUG"
+    LOGS_DIR: str = "logs"
+    LOG_MAX_AGE_DAYS: int = 21
+    LOG_MAX_TOTAL_BYTES: int = 1024 ** 3  # 1 ГБ
+    HEARTBEAT_FILE: str = "logs/heartbeat"
+    HEARTBEAT_MAX_AGE: int = 120
 
     BOT_ENABLED: bool = False  # по умолчанию включён
 

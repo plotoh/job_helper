@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.db.models import AccountVacancy, Vacancy
 from app.hh_client.base_interfaces import IVacancyRepository
-from app.utils.time_utils import msk_now
+from app.hh_client.response_status import PENDING_STATUS, TERMINAL_STATUSES
+from app.utils.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -30,13 +31,13 @@ logger = logging.getLogger(__name__)
 # =============================================================
 _FRESHNESS_SQL = """
     CASE
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') - INTERVAL '1 day'  THEN 100
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') - INTERVAL '2 days' THEN 90
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') - INTERVAL '3 days' THEN 85
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') - INTERVAL '4 days' THEN 75
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') - INTERVAL '5 days' THEN 56
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') - INTERVAL '6 days' THEN 38
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow') - INTERVAL '7 days' THEN 19
+        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '1 day'  THEN 100
+        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '2 days' THEN 90
+        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '3 days' THEN 85
+        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '4 days' THEN 75
+        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '5 days' THEN 56
+        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '6 days' THEN 38
+        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '7 days' THEN 19
         ELSE 0
     END
 """
@@ -104,20 +105,20 @@ class VacancyRepository(IVacancyRepository):
         result = await self.session.execute(stmt)
         existing = result.scalar_one_or_none()
 
-        # MSK naive, чтобы совпадало с created_at вакансий
-        now_msk = msk_now().replace(tzinfo=None)
+        # naive UTC — единый формат всех DateTime-колонок
+        now_utc = utc_now_naive()
 
         if existing:
             existing.responded = True
             existing.response_status = status
-            existing.response_date = now_msk
+            existing.response_date = now_utc
         else:
             self.session.add(AccountVacancy(
                 account_id=account_id,
                 hh_id=hh_id,
                 responded=True,
                 response_status=status,
-                response_date=now_msk,
+                response_date=now_utc,
             ))
         if commit:
             await self.session.commit()
@@ -145,11 +146,24 @@ class VacancyRepository(IVacancyRepository):
         # literal_column — обёртка, у которой есть .desc()
         freshness_expr = literal_column(_FRESHNESS_SQL)
 
-        # NOT EXISTS: вакансия уже откликнута этим аккаунтом
+        # NOT EXISTS: вакансия уже закрыта для этого аккаунта.
+        # Терминальные статусы — навсегда; pending — только пока «в полёте».
+        # Протухший pending (старше TTL) снова доступен — reclaim после падения.
+        pending_cutoff = utc_now_naive() - timedelta(minutes=settings.PENDING_TTL_MINUTES)
         already_responded = (
             sa_select(AccountVacancy.hh_id)
             .where(AccountVacancy.hh_id == Vacancy.hh_id)
             .where(AccountVacancy.account_id == account_id)
+            .where(
+                or_(
+                    AccountVacancy.response_status.in_(TERMINAL_STATUSES),
+                    AccountVacancy.response_status.is_(None),
+                    and_(
+                        AccountVacancy.response_status == PENDING_STATUS,
+                        AccountVacancy.response_date >= pending_cutoff,
+                    ),
+                )
+            )
             .exists()
         )
 
@@ -210,8 +224,8 @@ class VacancyRepository(IVacancyRepository):
         return result.scalar_one()
 
     async def deactivate_old_vacancies(self, days: int) -> None:
-        # MSK naive — совпадает с форматом created_at
-        cutoff = msk_now().replace(tzinfo=None) - timedelta(days=days)
+        # naive UTC — совпадает с форматом created_at
+        cutoff = utc_now_naive() - timedelta(days=days)
         stmt = (
             update(Vacancy)
             .where(

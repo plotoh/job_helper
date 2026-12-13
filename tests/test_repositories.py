@@ -63,6 +63,7 @@ async def test_response_error_add(session: AsyncSession, test_account, test_vaca
     assert error.error_text == "Test error"
 
 
+@pytest.mark.pg
 async def test_vacancy_repo_get_random_unresponded(session: AsyncSession, test_account, monkeypatch):
     # Устанавливаем настройки, чтобы вакансия гарантированно подходила
     monkeypatch.setattr(settings, 'VACANCY_TTL_DAYS', 100)

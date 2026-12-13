@@ -46,7 +46,7 @@ class AccountStateRepository:
             await self.session.refresh(new_state)
             return new_state
 
-    async def increment_done(self, account_id: int, today: date) -> int:
+    async def increment_done(self, account_id: int, today: date, commit: bool = True) -> int:
         """Увеличить счётчик выполненных откликов на 1 и вернуть новое значение"""
         stmt = (
             update(AccountDailyState)
@@ -60,7 +60,8 @@ class AccountStateRepository:
             .returning(AccountDailyState.done_count)
         )
         result = await self.session.execute(stmt)
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
         return result.scalar_one()
 
     async def update_status(

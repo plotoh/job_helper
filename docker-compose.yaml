@@ -6,6 +6,8 @@ services:
       POSTGRES_USER: user
       POSTGRES_PASSWORD: pass
       POSTGRES_DB: hhparser
+      # Детерминированный now(): func.now() должен писать UTC.
+      TZ: UTC
     volumes:
       - pgdata:/var/lib/postgresql/data
     restart: unless-stopped
@@ -14,6 +16,26 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: hhparser_migrate
+    command: python -m app.db.migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: hhparser
+      DB_USER: user
+      DB_PASSWORD: pass
+      LOGS_DIR: /app/logs
+      LOG_LEVEL: INFO
 
   worker:
     build:
@@ -25,6 +47,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.scheduler.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+    env_file: .env
     environment:
       RESPONSES_ENABLED: "true"
       TZ: Europe/Moscow
@@ -52,9 +83,13 @@ services:
       DAILY_LIMIT_MIN: 97
       DAILY_LIMIT_MAX: 156
       LOG_LEVEL: INFO
+      LOGS_DIR: /app/logs
+      HEARTBEAT_FILE: /app/logs/heartbeat
+      RESPONSES_ARCHIVE_DIR: /archive/responses
     volumes:
       - ./cookies:/app/cookies
-      - ../hhparser-logs:/app/logs
+      - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs
+      - ${RESPONSES_ARCHIVE_HOST_DIR:-../job_helper_responses_logs}:/archive/responses
 #      - ./message_template.txt:/app/message_template.txt
 
   web:
@@ -66,21 +101,33 @@ services:
       - "127.0.0.1:8000:8000"
     restart: unless-stopped
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    env_file: .env
     environment:
-      - DB_HOST=postgres
-      - DB_PORT=5432
-      - DB_NAME=hhparser
-      - DB_USER=user
-      - DB_PASSWORD=pass
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: hhparser
+      DB_USER: user
+      DB_PASSWORD: pass
+      TZ: Europe/Moscow
+      LOGS_DIR: /app/logs
+      LOG_LEVEL: INFO
     volumes:
-      - ../hhparser-logs:/app/logs  # общий каталог логов с worker
+      - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs  # общий каталог логов с worker
 
 #  bot:
 #    dns:
 #      - 8.8.8.8
 #      - 1.1.1.1
-#      - 1.0.0.1
 #    build:
 #      context: .
 #      dockerfile: Dockerfile.web.bot
@@ -90,6 +137,7 @@ services:
 #    depends_on:
 #      postgres:
 #        condition: service_healthy
+#    env_file: .env
 #    environment:
 #      BOT_ENABLED: ${BOT_ENABLED:-true}
 #      TZ: Europe/Moscow
@@ -98,9 +146,6 @@ services:
 #      DB_NAME: hhparser
 #      DB_USER: user
 #      DB_PASSWORD: pass
-#      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
-#      TELEGRAM_ADMIN_ID: ${TELEGRAM_ADMIN_ID}
-#      TELEGRAM_USERS_IDS: ${TELEGRAM_USERS_IDS}
 #      LOG_LEVEL: INFO
 #    volumes:
 #      - ./cookies:/app/cookies

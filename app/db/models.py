@@ -1,11 +1,11 @@
 # app/db/models.py
 
 from sqlalchemy import Column, String, Integer, Boolean, DateTime, ForeignKey, JSON, Date, Enum, UniqueConstraint, \
-    BigInteger, Text
+    BigInteger, Text, Index
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.sql import func
-import json
-from datetime import datetime
+
+from app.utils.time_utils import utc_now_naive
 
 Base = declarative_base()
 
@@ -28,6 +28,10 @@ class Vacancy(Base):
     score = Column(Integer, default=0)
     level = Column(String(20), nullable=False, default='regular')
 
+    __table_args__ = (
+        Index('ix_vacancies_actual_created', 'is_actual', 'created_at'),
+    )
+
 
 # app/db/models.py
 
@@ -38,6 +42,9 @@ class Account(Base):
     tg_username = Column(String, unique=True, nullable=True)
     resume_id = Column(String, nullable=False)
     created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
     # --- Активация ---
     is_enabled = Column(Boolean, default=True, server_default='true')
@@ -74,6 +81,11 @@ class AccountVacancy(Base):
     response_date = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
+    __table_args__ = (
+        Index('ix_account_vacancy_account_date', 'account_id', 'response_date'),
+        Index('ix_account_vacancy_hh_status', 'hh_id', 'response_status'),
+    )
+
 
 class ResponseError(Base):
     """Ошибки при откликах"""
@@ -87,6 +99,10 @@ class ResponseError(Base):
     created_at = Column(DateTime, server_default=func.now())
     reported = Column(Boolean, default=False)  # отправлено ли пользователю
     reported_at = Column(DateTime, nullable=True)  # когда отправлено
+
+    __table_args__ = (
+        Index('ix_response_errors_account_created', 'account_id', 'created_at'),
+    )
 
 
 class AccountDailyState(Base):
@@ -124,6 +140,10 @@ class ParsingLog(Base):
     status = Column(String, nullable=False)  # success, failed
     error = Column(String, nullable=True)
 
+    __table_args__ = (
+        Index('ix_parsing_log_window_started', 'window_index', 'started_at'),
+    )
+
 
 class ParsingProgress(Base):
     __tablename__ = 'parsing_progress'
@@ -150,7 +170,7 @@ class SearchFilter(Base):
     name = Column(String(255), nullable=False)
     url = Column(Text, nullable=False)
     is_active = Column(Boolean, nullable=False, default=False, index=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.now)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
 
     def __repr__(self):
         return f"<SearchFilter(id={self.id}, name={self.name!r}, active={self.is_active})>"
