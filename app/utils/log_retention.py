@@ -1,5 +1,8 @@
-"""Очистка каталога логов: по возрасту и по суммарному размеру."""
+"""Очистка каталога логов: по возрасту, по размеру и архив responses."""
 import logging
+import os
+import re
+import shutil
 import time
 from pathlib import Path
 
@@ -9,7 +12,9 @@ MAX_AGE_DAYS = 21
 MAX_TOTAL_BYTES = 1024 ** 3  # 1 ГБ
 
 # файлы, в которые пишут прямо сейчас — удалять нельзя
-_ACTIVE_NAMES = {"worker.log"}
+# heartbeat обновляется каждые 30 секунд и тоже не должен попасть под ретеншен
+_ACTIVE_NAMES = {"worker.log", "heartbeat"}
+_RESPONSES_RE = re.compile(r"^responses_(\d{4}-\d{2}-\d{2})\.txt$")
 
 
 def _is_active(path: Path, root: Path) -> bool:
@@ -22,47 +27,125 @@ def _is_active(path: Path, root: Path) -> bool:
     return False
 
 
-def _files(root: Path) -> list[Path]:
-    return [p for p in root.rglob("*") if p.is_file() and not _is_active(p, root)]
+def _snapshot(root: Path) -> list[tuple[Path, os.stat_result]]:
+    """Один stat на файл; активные и исчезнувшие файлы исключены."""
+    out: list[tuple[Path, os.stat_result]] = []
+    for p in root.rglob("*"):
+        if not p.is_file() or _is_active(p, root):
+            continue
+        try:
+            out.append((p, p.stat()))
+        except OSError:
+            continue
+    return out
+
+
+def _unlink(path: Path, st: os.stat_result) -> int:
+    """Удалить файл. Возвращает размер или -1 при ошибке."""
+    try:
+        path.unlink()
+        return st.st_size
+    except OSError:
+        logger.warning("Не удалось удалить %s", path, exc_info=True)
+        return -1
+
+
+def archive_responses(
+    responses_dir: str | Path,
+    archive_root: str | Path,
+    max_age_days: int = MAX_AGE_DAYS,
+) -> dict[str, int]:
+    """Перенести responses_*.txt старше TTL в <archive>/<YYYY-MM-DD>/."""
+    src = Path(responses_dir)
+    if not src.exists():
+        return {"moved": 0}
+
+    dst_root = Path(archive_root)
+    cutoff = time.time() - max_age_days * 86400
+    moved = 0
+
+    for p in src.glob("responses_*.txt"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_mtime >= cutoff:
+            continue
+
+        match = _RESPONSES_RE.match(p.name)
+        day = match.group(1) if match else time.strftime(
+            "%Y-%m-%d", time.localtime(st.st_mtime)
+        )
+        target_dir = dst_root / day
+        target = target_dir / p.name
+
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                # повторный прогон/частичный перенос — дописываем
+                with open(target, "a", encoding="utf-8") as out, \
+                        open(p, "r", encoding="utf-8") as inp:
+                    out.write(inp.read())
+                p.unlink()
+            else:
+                shutil.move(str(p), str(target))
+            moved += 1
+        except OSError:
+            logger.warning("Не удалось архивировать %s", p, exc_info=True)
+
+    if moved:
+        logger.info("responses: архивировано %d файлов в %s", moved, dst_root)
+    return {"moved": moved}
+
+
+def _trim_priority(item: tuple[Path, os.stat_result]) -> tuple[int, float]:
+    path, st = item
+    # 0 — debug-дампы (удаляем первыми), 1 — бизнес-логи
+    return (0 if "debug" in path.parts else 1, st.st_mtime)
 
 
 def prune_logs(
     logs_dir: str | Path = "logs",
+    archive_responses_dir: str | Path | None = None,
     max_age_days: int = MAX_AGE_DAYS,
     max_total_bytes: int = MAX_TOTAL_BYTES,
-) -> dict:
+) -> dict[str, int]:
     root = Path(logs_dir)
+    result = {"removed": 0, "freed": 0, "archived": 0}
     if not root.exists():
-        return {"removed": 0, "freed": 0}
+        return result
 
-    removed = 0
-    freed = 0
+    if archive_responses_dir:
+        result["archived"] = archive_responses(
+            root / "responses", archive_responses_dir, max_age_days
+        )["moved"]
+
     cutoff = time.time() - max_age_days * 86400
 
-    for p in _files(root):
-        try:
-            st = p.stat()
-            if st.st_mtime < cutoff:
-                p.unlink()
-                removed += 1
-                freed += st.st_size
-        except OSError:
-            logger.warning("Не удалось удалить %s", p, exc_info=True)
+    for path, st in _snapshot(root):
+        # responses/ не удаляем никогда: либо архивируем, либо оставляем как есть.
+        if path.parent.name == "responses":
+            continue
+        if st.st_mtime < cutoff:
+            freed = _unlink(path, st)
+            if freed >= 0:
+                result["removed"] += 1
+                result["freed"] += freed
 
-    # добираем по размеру, начиная с самого старого
-    remaining = sorted(_files(root), key=lambda p: p.stat().st_mtime)
-    total = sum(p.stat().st_size for p in remaining)
-    for p in remaining:
+    # добираем по размеру: сначала debug, затем остальное
+    remaining = [
+        item for item in _snapshot(root)
+        if item[0].parent.name != "responses"
+    ]
+    total = sum(st.st_size for _, st in remaining)
+    for path, st in sorted(remaining, key=_trim_priority):
         if total <= max_total_bytes:
             break
-        try:
-            st = p.stat()
-            p.unlink()
-            total -= st.st_size
-            removed += 1
-            freed += st.st_size
-        except OSError:
-            logger.warning("Не удалось удалить %s", p, exc_info=True)
+        freed = _unlink(path, st)
+        if freed >= 0:
+            total -= freed
+            result["removed"] += 1
+            result["freed"] += freed
 
     for d in sorted(
         (x for x in root.rglob("*") if x.is_dir()),
@@ -74,10 +157,9 @@ def prune_logs(
         except OSError:
             pass
 
-    if removed:
+    if result["removed"] or result["archived"]:
         logger.info(
-            "Очистка логов: удалено %d файлов, освобождено %.1f МБ",
-            removed,
-            freed / 1024 ** 2,
+            "Очистка логов: удалено %d, архивировано %d, освобождено %.1f МБ",
+            result["removed"], result["archived"], result["freed"] / 1024 ** 2,
         )
-    return {"removed": removed, "freed": freed}
+    return result

@@ -49,6 +49,7 @@
     <div class="stat-item"><strong>Актуальных:</strong> <span id="vacancy-actual">0</span></div>
     <div class="stat-item"><strong>Аккаунтов:</strong> <span id="accounts-count">0</span></div>
     <div class="stat-item"><strong>Откликов сегодня:</strong> <span id="responses-today">0</span></div>
+    <div class="stat-item"><strong>Неизвестных исходов:</strong> <span id="unknown-today">0</span></div>
     <div class="stat-item"><strong>Ошибок сегодня:</strong> <span id="errors-today">0</span></div>
 </div>
 <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -225,6 +226,7 @@
                 document.getElementById('vacancy-actual').textContent = data.vacancies_actual;
                 document.getElementById('accounts-count').textContent = data.accounts_total;
                 document.getElementById('responses-today').textContent = data.responses_today;
+                document.getElementById('unknown-today').textContent = data.unknown_today ?? 0;
                 document.getElementById('errors-today').textContent = data.errors_today;
 
                 const tbody = document.getElementById('accounts-body');
@@ -438,7 +440,7 @@
         }
 
         if (errors.length) {
-            msg.innerHTML = `<div class="message error">❌ Ошибки: ${errors.join('; ')}</div>`;
+            msg.innerHTML = `<div class="message error">❌ Ошибки: ${escapeHtml(errors.join('; '))}</div>`;
         } else {
             msg.innerHTML = '<div class="message success">✅ Сохранено</div>';
             await loadFilters();

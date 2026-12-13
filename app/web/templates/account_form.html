@@ -218,7 +218,11 @@
             msg.innerHTML = '<div class="message success">✅ Сохранено</div>';
             if (isNew) setTimeout(() => window.location.href = '/', 800);
         } else {
-            msg.innerHTML = `<div class="message error">❌ ${result.detail || 'Ошибка'}</div>`;
+            msg.replaceChildren();
+            const box = document.createElement('div');
+            box.className = 'message error';
+            box.textContent = `❌ ${result.detail || 'Ошибка'}`;
+            msg.appendChild(box);
         }
     });
 

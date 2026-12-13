@@ -23,7 +23,7 @@
             {% if state %}
                 Сделано: {{ state.done_count }} / {{ state.daily_limit }},
                 Статус: <span class="status-{{ state.status }}">{{ state.status }}</span>
-                {% if state.pause_until %} (пауза до {{ state.pause_until }}){% endif %}
+                {% if state.pause_until %} (пауза до {{ state.pause_until|msk }}){% endif %}
             {% else %}
                 Нет данных
             {% endif %}
@@ -37,7 +37,7 @@
             <tbody>
                 {% for resp in responses %}
                 <tr>
-                    <td>{{ resp.response_date }}</td>
+                    <td>{{ resp.response_date|msk }}</td>
                     <td>{{ resp.hh_id }}</td>
                     <td>{{ resp.response_status }}</td>
                 </tr>
@@ -53,7 +53,7 @@
             <tbody>
                 {% for err in errors %}
                 <tr>
-                    <td>{{ err.created_at }}</td>
+                    <td>{{ err.created_at|msk }}</td>
                     <td>{{ err.error_type }}</td>
                     <td>{{ err.error_text }}</td>
                 </tr>

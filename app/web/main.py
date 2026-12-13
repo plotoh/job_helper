@@ -1,6 +1,6 @@
 # app/web/main.py
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -22,8 +22,14 @@ from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import AccountStateRepository
 from app.db.repositories.search_filter_repo import SearchFilterRepository
 from app.db.models import SearchFilter
+from app.hh_client.response_status import SUCCESS_STATUSES
 from app.utils.settings_utils import get_setting, set_setting
-from app.utils.time_utils import msk_now
+from app.utils.time_utils import (
+    as_utc_naive,
+    msk_day_start_utc_naive,
+    msk_now,
+    to_msk,
+)
 from app.utils.proxy_utils import normalize_proxy_server
 
 logging.basicConfig(level=logging.INFO)
@@ -31,6 +37,16 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="HH Parser Dashboard")
 templates = Jinja2Templates(directory="app/web/templates")
+
+
+def _format_msk(dt) -> str:
+    """Naive UTC из БД → строка в МСК для шаблонов."""
+    if not dt:
+        return ""
+    return to_msk(dt).strftime("%d.%m.%Y %H:%M")
+
+
+templates.env.filters["msk"] = _format_msk
 
 
 # ---------- Pydantic ----------
@@ -73,6 +89,19 @@ class SearchFilterUpdate(BaseModel):
     url: Optional[str] = None
 
 
+# ---------- Health ----------
+@app.get("/healthz")
+async def healthz():
+    """Liveness + readiness: приложение отвечает и БД доступна."""
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute(select(1))
+    except Exception as e:
+        logger.error("healthz: БД недоступна: %s", e)
+        raise HTTPException(503, "database unavailable")
+    return {"status": "ok"}
+
+
 # ---------- Pages ----------
 @app.get("/")
 async def index(request: Request):
@@ -86,7 +115,7 @@ async def vacancies_page(request: Request):
 
 @app.get("/logs")
 async def view_logs(request: Request):
-    log_dir = Path("logs/responses")
+    log_dir = Path(settings.LOGS_DIR) / "responses"
     logs = []
     if log_dir.exists():
         for file in sorted(log_dir.glob("responses_*.txt"), reverse=True)[:5]:
@@ -97,7 +126,7 @@ async def view_logs(request: Request):
 
 @app.get("/worker-logs")
 async def view_worker_logs(request: Request):
-    log_file = Path("logs/worker.log")
+    log_file = Path(settings.LOGS_DIR) / "worker.log"
     logs = []
     if log_file.exists():
         with open(log_file, "r", encoding="utf-8") as f:
@@ -132,7 +161,7 @@ async def edit_account_page(request: Request, account_id: int):
 
 @app.get("/accounts/{account_id}/logs")
 async def account_logs(request: Request, account_id: int):
-    log_file = Path(f"logs/accounts/{account_id}.log")
+    log_file = Path(settings.LOGS_DIR) / "accounts" / f"{account_id}.log"
     logs = []
     if log_file.exists():
         with open(log_file, "r", encoding="utf-8") as f:
@@ -298,7 +327,7 @@ async def api_pause_account(account_id: int, request: PauseRequest):
             else msk_now() + timedelta(minutes=request.duration_minutes)
         )
         state.status = 'paused'
-        state.pause_until = pause_until_aware.replace(tzinfo=None)  # ← ключ
+        state.pause_until = as_utc_naive(pause_until_aware)  # в БД — naive UTC
         state.manual_override = False
         await session.commit()
         return {"status": "ok", "pause_until": pause_until_aware.isoformat()}
@@ -350,11 +379,22 @@ async def api_stats():
         )).scalar() or 0
 
         today = msk_now().date()
-        start_of_day = datetime.combine(today, datetime.min.time())
+        start_of_day = msk_day_start_utc_naive(today)
 
         responses_today_total = (await session.execute(
             select(func.count(AccountVacancy.hh_id))
-            .where(AccountVacancy.response_date >= start_of_day)
+            .where(
+                AccountVacancy.response_date >= start_of_day,
+                AccountVacancy.response_status.in_(SUCCESS_STATUSES),
+            )
+        )).scalar() or 0
+
+        unknown_today_total = (await session.execute(
+            select(func.count(AccountVacancy.hh_id))
+            .where(
+                AccountVacancy.response_date >= start_of_day,
+                AccountVacancy.response_status == 'outcome_unknown',
+            )
         )).scalar() or 0
 
         errors_today_total = (await session.execute(
@@ -372,7 +412,16 @@ async def api_stats():
                 .where(
                     AccountVacancy.account_id == acc.id,
                     AccountVacancy.response_date >= start_of_day,
-                    AccountVacancy.response_status.in_(['success', 'wo_soprovod']),
+                    AccountVacancy.response_status.in_(SUCCESS_STATUSES),
+                )
+            )).scalar() or 0
+
+            unknown_acc = (await session.execute(
+                select(func.count(AccountVacancy.hh_id))
+                .where(
+                    AccountVacancy.account_id == acc.id,
+                    AccountVacancy.response_date >= start_of_day,
+                    AccountVacancy.response_status == 'outcome_unknown',
                 )
             )).scalar() or 0
 
@@ -401,9 +450,13 @@ async def api_stats():
                 "done": state.done_count if state else 0,
                 "limit": state.daily_limit if state else "?",
                 "status": state.status if state else "no data",
-                "pause_until": state.pause_until.isoformat() if state and state.pause_until else None,
+                "pause_until": (
+                    to_msk(state.pause_until).isoformat()
+                    if state and state.pause_until else None
+                ),
                 "manual_override": bool(state.manual_override) if state else False,
                 "responses_today": resp_acc,
+                "unknown_today": unknown_acc,
                 "tests_today": tests_acc,
                 "errors_today": errs_acc,
             })
@@ -413,6 +466,7 @@ async def api_stats():
             "vacancies_actual": actual_vacancies,
             "accounts_total": total_accounts,
             "responses_today": responses_today_total,
+            "unknown_today": unknown_today_total,
             "errors_today": errors_today_total,
             "accounts": accounts_data,
         }
@@ -461,7 +515,9 @@ async def api_vacancies(
                     "score": v.score,
                     "used_count": v.used_count,
                     "is_actual": v.is_actual,
-                    "created_at": v.created_at.isoformat() if v.created_at else None,
+                    "created_at": (
+                        to_msk(v.created_at).isoformat() if v.created_at else None
+                    ),
                     "salary_text": v.salary_text,
                 }
                 for v in vacancies
