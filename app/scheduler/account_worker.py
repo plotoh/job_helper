@@ -1,8 +1,7 @@
 # app/scheduler/account_worker.py
 import asyncio
 import logging
-import random
-from datetime import datetime, time, timedelta
+from datetime import time, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
@@ -23,8 +22,12 @@ from app.hh_client.response_status import (
     SUCCESS_STATUSES,
     ResponseStatus,
 )
-from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
+from app.scheduler.daily_planner import ensure_daily_state
+from app.scheduler.day_policy import DayActionKind, decide_day_action
+from app.scheduler.day_policy import check_pause as _policy_check_pause
+from app.scheduler.day_policy import next_pause_start as _policy_next_pause_start
 from app.scheduler.response_outcome import outcome_effects
+from app.utils.async_sleep import interruptible_sleep
 from app.utils.proxy_utils import build_proxy_dict
 from app.utils.settings_utils import (
     effective_settings,
@@ -32,7 +35,7 @@ from app.utils.settings_utils import (
     get_include_senior,
     get_setting,
 )
-from app.utils.time_utils import MSK_TZ, msk_now, utc_now_naive
+from app.utils.time_utils import msk_now, utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -103,34 +106,27 @@ class AccountWorker:
     async def _interruptible_sleep(self, seconds: float, watch_pause: bool = False):
         if seconds >= 300:
             self.log.info(f"💤 Сон {seconds / 60:.1f} мин (watch_pause={watch_pause})")
-        end_time = asyncio.get_running_loop().time() + seconds
-        last_db_check = asyncio.get_running_loop().time()
-        while not self.stop_event.is_set():
-            remaining = end_time - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                break
 
-            now_loop = asyncio.get_running_loop().time()
-            if now_loop - last_db_check >= 30:
-                last_db_check = now_loop
-                try:
-                    responses_enabled = await get_setting('responses_enabled', 'true')
-                    if responses_enabled != 'true':
-                        self.log.debug("Глобальные отклики отключены, прерываем сон")
-                        break
+        async def _should_break() -> bool:
+            try:
+                responses_enabled = await get_setting('responses_enabled', 'true')
+                if responses_enabled != 'true':
+                    self.log.debug("Глобальные отклики отключены, прерываем сон")
+                    return True
 
-                    if watch_pause:
-                        async with AsyncSessionLocal() as session:
-                            state_repo = AccountStateRepository(session)
-                            today = msk_now().date()
-                            state = await state_repo.get_for_today(self.account_id, today)
-                            if state and state.manual_override:
-                                self.log.debug("Ручной override включён, прерываем сон")
-                                break
-                except Exception as e:
-                    self.log.warning(f"Ошибка проверки статуса в БД во время сна: {e}")
+                if watch_pause:
+                    async with AsyncSessionLocal() as session:
+                        state_repo = AccountStateRepository(session)
+                        today = msk_now().date()
+                        state = await state_repo.get_for_today(self.account_id, today)
+                        if state and state.manual_override:
+                            self.log.debug("Ручной override включён, прерываем сон")
+                            return True
+            except Exception as e:
+                self.log.warning(f"Ошибка проверки статуса в БД во время сна: {e}")
+            return False
 
-            await asyncio.sleep(min(remaining, 10))
+        await interruptible_sleep(seconds, self.stop_event, should_break=_should_break)
 
     # ---------- Проверка и пересоздание браузерного контекста ----------
 
@@ -217,25 +213,14 @@ class AccountWorker:
             state = await state_repo.get_for_today(self.account_id, today)
 
             if not state:
-                limit = generate_daily_limit(
-                    self.cfg["daily_limit_min"], self.cfg["daily_limit_max"]
+                state, created = await ensure_daily_state(
+                    state_repo, self.account_id, today, self.cfg, status='active'
                 )
-                pauses = generate_pauses(
-                    self.cfg["work_start_hour"], self.cfg["work_start_minute"],
-                    self.cfg["work_end_hour"], self.cfg["work_end_minute"],
-                    self.cfg["pause_count"],
-                    self.cfg["pause_min_minutes"], self.cfg["pause_max_minutes"],
-                    self.cfg["min_gap_minutes"],
-                )
-                data = {
-                    'daily_limit': limit,
-                    'pauses': pauses,
-                    'done_count': 0,
-                    'status': 'active',
-                    'manual_override': False,
-                }
-                await state_repo.create_or_update(self.account_id, today, data)
-                self.log.info(f"📅 Создан state на {today}: limit={limit}, pauses={len(pauses)}")
+                if created:
+                    self.log.info(
+                        f"📅 Создан state на {today}: limit={state.daily_limit}, "
+                        f"pauses={len(state.pauses or [])}"
+                    )
                 return
 
             daily_limit = state.daily_limit
@@ -246,7 +231,6 @@ class AccountWorker:
             state_pause_until = state.pause_until
 
         now = msk_now()
-        current_time = now.time()
 
         # ============================================================
         # Проверка дневного лимита (вне сессии)
@@ -270,109 +254,89 @@ class AccountWorker:
                     return
 
         # ============================================================
-        # MANUAL OVERRIDE: игнорируем расписание и паузы
+        # Политика дня (чистая функция): ветвление — там, исполнение — здесь
         # ============================================================
-        if state_manual_override:
-            interval = random.uniform(34, 117)
-            self.log.debug(f"manual_override активен, ждём {interval:.1f}s")
-            await self._interruptible_sleep(interval, watch_pause=False)
+        action = decide_day_action(
+            now,
+            now_utc_naive=utc_now_naive(),
+            state_status=state_status,
+            state_pauses=state_pauses,
+            manual_override=state_manual_override,
+            pause_until=state_pause_until,
+            work_start=self.work_start,
+            work_end=self.work_end,
+        )
 
+        if action.clear_pause and action.kind not in (
+            DayActionKind.PAUSED_UNTIL, DayActionKind.SCHEDULED_PAUSE
+        ):
+            async with AsyncSessionLocal() as s:
+                await AccountStateRepository(s).update_status(
+                    self.account_id, today, 'active', pause_until=None
+                )
+
+        if action.kind is DayActionKind.MANUAL_RESPONSE:
+            self.log.debug(f"manual_override активен, ждём {action.sleep_seconds:.1f}s")
+            await self._interruptible_sleep(action.sleep_seconds, watch_pause=False)
             if await get_setting('responses_enabled', 'true') != 'true':
                 await self._interruptible_sleep(30, watch_pause=False)
                 return
-
             await self._do_response(daily_limit, today)
             return
 
-        # ============================================================
-        # ОБЫЧНЫЙ РЕЖИМ
-        # ============================================================
-
-        # --- До начала рабочего дня ---
-        if current_time < self.work_start:
-            sleep_seconds = (
-                    datetime.combine(now.date(), self.work_start).replace(tzinfo=MSK_TZ) - now
-            ).total_seconds()
+        if action.kind is DayActionKind.SLEEP_UNTIL_WORK_START:
             self.log.info(
-                f"⏰ До начала рабочего дня {sleep_seconds / 60:.1f} мин "
+                f"⏰ До начала рабочего дня {action.sleep_seconds / 60:.1f} мин "
                 f"(старт в {self.work_start.strftime('%H:%M')})"
             )
-            await self._interruptible_sleep(sleep_seconds, watch_pause=True)
+            await self._interruptible_sleep(action.sleep_seconds, watch_pause=True)
             return
 
-        # --- После конца рабочего дня / завершено ---
-        if current_time >= self.work_end or state_status == 'completed':
-            if state_status != 'completed':
+        if action.kind is DayActionKind.END_OF_DAY:
+            if action.mark_completed:
                 async with AsyncSessionLocal() as s:
                     await AccountStateRepository(s).mark_completed(self.account_id, today)
-            tomorrow = now.date() + timedelta(days=1)
-            next_start = datetime.combine(tomorrow, self.work_start).replace(tzinfo=MSK_TZ)
-            sleep_seconds = (next_start - now).total_seconds()
             self.log.info(
                 f"🌙 Конец рабочего дня. Следующий старт "
-                f"{next_start.strftime('%d.%m %H:%M')} ({sleep_seconds / 3600:.1f} ч)"
+                f"{action.next_start.strftime('%d.%m %H:%M')} ({action.sleep_seconds / 3600:.1f} ч)"
             )
-            await self._interruptible_sleep(sleep_seconds, watch_pause=True)
+            await self._interruptible_sleep(action.sleep_seconds, watch_pause=True)
             return
 
-        # --- Пауза по pause_until ---
-        if state_status == 'paused' and state_pause_until:
-            now_naive = utc_now_naive()
-            if state_pause_until > now_naive:
-                sleep_seconds = (state_pause_until - now_naive).total_seconds()
-                self.log.info(f"⏸️ Пауза до {state_pause_until} ({sleep_seconds / 60:.1f} мин)")
-                await self._interruptible_sleep(sleep_seconds, watch_pause=True)
-                async with AsyncSessionLocal() as s:
-                    await AccountStateRepository(s).update_status(
-                        self.account_id, today, 'active', pause_until=None
-                    )
-                return
-            else:
-                async with AsyncSessionLocal() as s:
-                    await AccountStateRepository(s).update_status(
-                        self.account_id, today, 'active', pause_until=None
-                    )
-
-        # --- Запланированные паузы из расписания ---
-        in_pause, pause_end = self._check_pause(current_time, state_pauses)
-        if in_pause:
-            pause_end_dt = datetime.combine(now.date(), pause_end).replace(tzinfo=MSK_TZ)
-            sleep_seconds = (pause_end_dt - now).total_seconds()
-            if sleep_seconds <= 0:
-                return
+        if action.kind is DayActionKind.PAUSED_UNTIL:
             self.log.info(
-                f"☕ Запланированная пауза до {pause_end.strftime('%H:%M')} "
-                f"({sleep_seconds / 60:.1f} мин)"
+                f"⏸️ Пауза до {state_pause_until} ({action.sleep_seconds / 60:.1f} мин)"
             )
-            pause_until_naive = utc_now_naive() + timedelta(seconds=sleep_seconds)
-            async with AsyncSessionLocal() as s:
-                await AccountStateRepository(s).update_status(
-                    self.account_id, today, 'paused', pause_until=pause_until_naive
-                )
-            await self._interruptible_sleep(sleep_seconds, watch_pause=True)
+            await self._interruptible_sleep(action.sleep_seconds, watch_pause=True)
             async with AsyncSessionLocal() as s:
                 await AccountStateRepository(s).update_status(
                     self.account_id, today, 'active', pause_until=None
                 )
             return
 
-        # --- Интервал до следующего отклика ---
-        next_pause_start = self._next_pause_start(current_time, state_pauses)
-        max_sleep = None
-        if next_pause_start:
-            next_start_dt = datetime.combine(now.date(), next_pause_start).replace(tzinfo=MSK_TZ)
-            seconds_to_pause = (next_start_dt - now).total_seconds()
-            max_sleep = max(0.0, seconds_to_pause - 60)
+        if action.kind is DayActionKind.SCHEDULED_PAUSE:
+            self.log.info(
+                f"☕ Запланированная пауза до {action.pause_end.strftime('%H:%M')} "
+                f"({action.sleep_seconds / 60:.1f} мин)"
+            )
+            pause_until_naive = utc_now_naive() + timedelta(seconds=action.sleep_seconds)
+            async with AsyncSessionLocal() as s:
+                await AccountStateRepository(s).update_status(
+                    self.account_id, today, 'paused', pause_until=pause_until_naive
+                )
+            await self._interruptible_sleep(action.sleep_seconds, watch_pause=True)
+            async with AsyncSessionLocal() as s:
+                await AccountStateRepository(s).update_status(
+                    self.account_id, today, 'active', pause_until=None
+                )
+            return
 
-        min_interval = 34
-        max_interval = 117
-        upper_bound = min(max_interval, max_sleep) if max_sleep is not None else max_interval
-        if upper_bound < min_interval:
-            upper_bound = min_interval
+        if action.kind is DayActionKind.NONE:
+            return
 
-        interval = random.uniform(min_interval, upper_bound)
-        self.log.info(f"Waiting {interval:.1f}s before next response")
-        await self._interruptible_sleep(interval, watch_pause=False)
+        # RESPOND_AFTER_INTERVAL
+        self.log.info(f"Waiting {action.sleep_seconds:.1f}s before next response")
+        await self._interruptible_sleep(action.sleep_seconds, watch_pause=False)
 
         if await get_setting('responses_enabled', 'true') != 'true':
             await self._interruptible_sleep(30, watch_pause=False)
@@ -381,17 +345,10 @@ class AccountWorker:
         await self._do_response(daily_limit, today)
 
     def _check_pause(self, current_time: time, pauses: list) -> tuple[bool, Optional[time]]:
-        for p in pauses:
-            start = datetime.strptime(p['start'], "%H:%M").time()
-            end = datetime.strptime(p['end'], "%H:%M").time()
-            if start <= current_time < end:
-                return True, end
-        return False, None
+        return _policy_check_pause(current_time, pauses)
 
     def _next_pause_start(self, current_time: time, pauses: list) -> Optional[time]:
-        starts = [datetime.strptime(p['start'], "%H:%M").time() for p in pauses]
-        future_starts = [t for t in starts if t > current_time]
-        return min(future_starts) if future_starts else None
+        return _policy_next_pause_start(current_time, pauses)
 
     # ---------- Логирование откликов ----------
 

@@ -21,6 +21,7 @@ from app.hh_client.detail_parser import HHVacancyDetailParser
 from app.hh_client.list_parser import HHVacancyListParser
 from app.hh_client.vacancy_filter import VacancyFilter
 from app.scoring.scorer import VacancyScorer
+from app.utils.async_sleep import interruptible_sleep
 from app.utils.time_utils import (
     MSK_TZ,
     as_utc_naive,
@@ -160,12 +161,7 @@ class ParsingScheduler:
 
     async def _interruptible_sleep(self, seconds: float):
         """Спит с проверкой stop_event каждые 10 секунд."""
-        end_time = asyncio.get_running_loop().time() + seconds
-        while not self.stop_event.is_set():
-            remaining = end_time - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(remaining, 10))
+        await interruptible_sleep(seconds, self.stop_event)
 
     async def force_parse(self, pages: int = 3):
         """

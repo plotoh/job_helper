@@ -71,3 +71,34 @@ def generate_daily_limit(min_limit: int = None, max_limit: int = None) -> int:
     min_limit = min_limit if min_limit is not None else settings.DAILY_LIMIT_MIN
     max_limit = max_limit if max_limit is not None else settings.DAILY_LIMIT_MAX
     return random.randint(min_limit, max_limit)
+
+
+async def ensure_daily_state(state_repo, account_id, today, cfg: Dict, *, status: str = "active"):
+    """Получить стейт на сегодня или создать (лимит+паузы из cfg).
+
+    Единая точка создания для AccountWorker и Worker._daily_planner_loop:
+    раньше логика дублировалась, а статус расходился ('active' vs 'pending'
+    в зависимости от того, кто создал). Статус теперь параметр вызывающего.
+    Возвращает (state, created).
+    """
+    existing = await state_repo.get_for_today(account_id, today)
+    if existing is not None:
+        return existing, False
+
+    limit = generate_daily_limit(cfg["daily_limit_min"], cfg["daily_limit_max"])
+    pauses = generate_pauses(
+        cfg["work_start_hour"], cfg["work_start_minute"],
+        cfg["work_end_hour"], cfg["work_end_minute"],
+        cfg["pause_count"],
+        cfg["pause_min_minutes"], cfg["pause_max_minutes"],
+        cfg["min_gap_minutes"],
+    )
+    data = {
+        'daily_limit': limit,
+        'pauses': pauses,
+        'done_count': 0,
+        'status': status,
+        'manual_override': False,
+    }
+    state = await state_repo.create_or_update(account_id, today, data)
+    return state, True

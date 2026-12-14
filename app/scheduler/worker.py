@@ -11,9 +11,10 @@ from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import AccountStateRepository
 from app.hh_client.browser_manager import BrowserManager
 from app.scheduler.account_worker import AccountWorker
-from app.scheduler.daily_planner import generate_daily_limit, generate_pauses
+from app.scheduler.daily_planner import ensure_daily_state
 from app.scheduler.healthcheck import HEARTBEAT_FILE
 from app.scheduler.parsing_scheduler import ParsingScheduler
+from app.utils.async_sleep import interruptible_sleep
 from app.utils.log_retention import prune_logs
 from app.utils.logging_setup import setup_logging as _setup_logging
 from app.utils.proxy_utils import build_proxy_dict
@@ -243,29 +244,12 @@ class Worker:
                     today = now.date()
                     state_repo = AccountStateRepository(session)
                     for acc in accounts:
-                        existing = await state_repo.get_for_today(acc.id, today)
-                        if existing:
-                            continue
                         cfg = effective_settings(acc, settings)
-                        limit = generate_daily_limit(
-                            cfg["daily_limit_min"], cfg["daily_limit_max"]
+                        state, created = await ensure_daily_state(
+                            state_repo, acc.id, today, cfg, status='pending'
                         )
-                        pauses = generate_pauses(
-                            cfg["work_start_hour"], cfg["work_start_minute"],
-                            cfg["work_end_hour"], cfg["work_end_minute"],
-                            cfg["pause_count"],
-                            cfg["pause_min_minutes"], cfg["pause_max_minutes"],
-                            cfg["min_gap_minutes"],
-                        )
-                        data = {
-                            'daily_limit': limit,
-                            'pauses': pauses,
-                            'done_count': 0,
-                            'status': 'pending',
-                            'manual_override': False,
-                        }
-                        await state_repo.create_or_update(acc.id, today, data)
-                        logger.info(f"Account {acc.id}: limit={limit}")
+                        if created:
+                            logger.info(f"Account {acc.id}: limit={state.daily_limit}")
 
                 await self._cleanup_old_vacancies()
         except asyncio.CancelledError:
@@ -305,12 +289,7 @@ class Worker:
         logger.info("Cleanup completed.")
 
     async def _interruptible_sleep(self, seconds: float):
-        end_time = asyncio.get_running_loop().time() + seconds
-        while not self.stop_event.is_set():
-            remaining = end_time - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(remaining, 10))
+        await interruptible_sleep(seconds, self.stop_event)
 
     async def stop(self):
         logger = logging.getLogger(__name__)
