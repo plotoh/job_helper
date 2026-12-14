@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Dict, List
 
 logger = logging.getLogger(__name__)
@@ -62,3 +63,44 @@ def load_cookies_full(file_path: str) -> List[dict]:
         logger.error(f"Ошибка загрузки cookies из {file_path}: {e}")
         raise
     return cookies_list
+
+
+def check_cookies_unique(accounts, cookies_dir, log=None) -> None:
+    """
+    Sanity check: не загружены ли одинаковые cookies под разные аккаунты.
+    Читает hhul из каждого файла cookies и логирует коллизии.
+    """
+    log = log or logger
+    hhul_map = {}  # hhul → "account_id (tg_username)"
+
+    for acc in accounts:
+        cookies_file = Path(cookies_dir) / f"{acc.tg_username}.txt"
+        if not cookies_file.exists():
+            continue
+        try:
+            with open(cookies_file, encoding="utf-8") as f:
+                for line in f:
+                    parts = line.strip().split("\t")
+                    if len(parts) >= 7 and parts[5] == "hhul":
+                        hhul = parts[6].strip()
+                        if not hhul:
+                            continue
+                        label = f"{acc.id} ({acc.tg_username})"
+                        if hhul in hhul_map:
+                            log.error(
+                                f"❌ КРИТИЧНО: cookies {label} и {hhul_map[hhul]} "
+                                f"имеют одинаковый hhul={hhul[:8]}..."
+                            )
+                        else:
+                            hhul_map[hhul] = label
+                        break
+        except Exception as e:
+            log.warning(f"Не удалось прочитать cookies {cookies_file}: {e}")
+
+    if hhul_map and len(hhul_map) < len(accounts):
+        log.warning(
+            f"⚠️ Найдено {len(hhul_map)} уникальных hhul для {len(accounts)} аккаунтов. "
+            "Проверьте файлы cookies!"
+        )
+    else:
+        log.info(f"✅ Cookies проверены: {len(hhul_map)} уникальных hhul")

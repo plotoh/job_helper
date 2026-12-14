@@ -36,16 +36,23 @@ async def get_include_senior() -> bool:
 
 
 def effective_settings(account, settings) -> dict:
-    """Возвращает настройки аккаунта с fallback на глобальные."""
+    """Возвращает настройки аккаунта с fallback на глобальные.
+
+    Fallback — только по None: значения 0 (старт в полночь, ноль пауз,
+    нулевой лимит) являются валидными и не должны заменяться глобальными.
+    """
+    def pick(value, fallback):
+        return value if value is not None else fallback
+
     return {
-        "work_start_hour": account.work_start_hour or settings.WORK_START_HOUR,
-        "work_start_minute": account.work_start_minute if account.work_start_minute is not None else settings.WORK_START_MINUTE,
-        "work_end_hour": account.work_end_hour or settings.WORK_END_HOUR,
-        "work_end_minute": account.work_end_minute if account.work_end_minute is not None else settings.WORK_END_MINUTE,
-        "pause_count": account.pause_count or settings.PAUSE_COUNT,
-        "pause_min_minutes": account.pause_min_minutes or settings.PAUSE_MIN_MINUTES,
-        "pause_max_minutes": account.pause_max_minutes or settings.PAUSE_MAX_MINUTES,
-        "min_gap_minutes": account.min_gap_minutes or settings.MIN_GAP_MINUTES,
-        "daily_limit_min": account.daily_limit_min or settings.DAILY_LIMIT_MIN,
-        "daily_limit_max": account.daily_limit_max or settings.DAILY_LIMIT_MAX,
+        "work_start_hour": pick(account.work_start_hour, settings.WORK_START_HOUR),
+        "work_start_minute": pick(account.work_start_minute, settings.WORK_START_MINUTE),
+        "work_end_hour": pick(account.work_end_hour, settings.WORK_END_HOUR),
+        "work_end_minute": pick(account.work_end_minute, settings.WORK_END_MINUTE),
+        "pause_count": pick(account.pause_count, settings.PAUSE_COUNT),
+        "pause_min_minutes": pick(account.pause_min_minutes, settings.PAUSE_MIN_MINUTES),
+        "pause_max_minutes": pick(account.pause_max_minutes, settings.PAUSE_MAX_MINUTES),
+        "min_gap_minutes": pick(account.min_gap_minutes, settings.MIN_GAP_MINUTES),
+        "daily_limit_min": pick(account.daily_limit_min, settings.DAILY_LIMIT_MIN),
+        "daily_limit_max": pick(account.daily_limit_max, settings.DAILY_LIMIT_MAX),
     }

@@ -144,7 +144,14 @@ class AccountWorker:
     async def _recreate_browser_context(self) -> bool:
         self.log.warning("♻️ Пересоздаём browser context...")
         try:
-            await asyncio.wait_for(self.context.close(), timeout=10)
+            if self.browser_manager is not None:
+                # Через менеджер: закрытый контекст убирается из его списка,
+                # иначе contexts бесконечно растёт и stop() закрывает мёртвые.
+                await asyncio.wait_for(
+                    self.browser_manager.close_context(self.context), timeout=10
+                )
+            else:
+                await asyncio.wait_for(self.context.close(), timeout=10)
         except Exception as e:
             self.log.warning(f"Не удалось закрыть старый контекст: {e}")
 

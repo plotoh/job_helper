@@ -1,11 +1,9 @@
-from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import ResponseError, Vacancy
-from app.utils.time_utils import as_utc_naive
 
 
 class ResponseErrorRepository:
@@ -24,20 +22,6 @@ class ResponseErrorRepository:
         if commit:
             await self.session.commit()
         return error
-
-    async def count_for_account_last_hour(self, account_id: int, now: datetime) -> int:
-        # Aware-значение приводим к UTC с конверсиией, а не срезанием tzinfo:
-        # created_at в БД — naive UTC.
-        now = as_utc_naive(now)
-        one_hour_ago = now - timedelta(hours=1)
-        stmt = select(func.count(ResponseError.id)).where(
-            and_(
-                ResponseError.account_id == account_id,
-                ResponseError.created_at >= one_hour_ago
-            )
-        )
-        result = await self.session.execute(stmt)
-        return result.scalar()
 
     async def count_for_vacancy(
             self,

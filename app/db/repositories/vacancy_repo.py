@@ -12,6 +12,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import select as sa_select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -82,7 +83,16 @@ class VacancyRepository(IVacancyRepository):
             is_actual=True,
             level=level,
         )
-        self.session.add(new_vac)
+        # Savepoint: параллельный парсер (окно + force_parse) может успеть
+        # вставить ту же вакансию между SELECT выше и INSERT — тогда падаем
+        # только на этой строке, а не на всей странице/транзакции вызывающего.
+        try:
+            async with self.session.begin_nested():
+                self.session.add(new_vac)
+                await self.session.flush()
+        except IntegrityError:
+            logger.debug(f"Vacancy {vacancy['id']} already exists (race)")
+            return False
         if commit:
             await self.session.commit()
         logger.info(f"Saved new vacancy {vacancy['id']} - {vacancy['title']}")
@@ -196,19 +206,6 @@ class VacancyRepository(IVacancyRepository):
 
         result = await self.session.execute(stmt)
         return result.scalars().first()
-
-    async def is_test_required_by_any(self, hh_id: str) -> bool:
-        """True, если хоть один аккаунт уже получил test_required на эту вакансию."""
-        stmt = (
-            select(AccountVacancy.hh_id)
-            .where(and_(
-                AccountVacancy.hh_id == hh_id,
-                AccountVacancy.response_status == 'test_required',
-            ))
-            .limit(1)
-        )
-        result = await self.session.execute(stmt)
-        return result.scalar_one_or_none() is not None
 
     async def increment_used_count(self, hh_id: str, commit: bool = True) -> int:
         stmt = (

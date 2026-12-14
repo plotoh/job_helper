@@ -47,3 +47,14 @@ async def test_create_context():
             assert context is mock_context
             mock_browser.new_context.assert_awaited_once_with()  # теперь без прокси
             mock_context.add_cookies.assert_awaited_once_with(cookies)
+
+
+async def test_close_context_removes_from_list():
+    manager = BrowserManager(headless=True)
+    context = AsyncMock()
+    manager.contexts.append(context)
+
+    await manager.close_context(context)
+
+    context.close.assert_awaited_once()
+    assert manager.contexts == []

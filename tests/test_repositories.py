@@ -64,6 +64,17 @@ async def test_response_error_add(session: AsyncSession, test_account, test_vaca
     assert error.error_text == "Test error"
 
 
+async def test_save_if_not_exists_duplicate_returns_false(session: AsyncSession):
+    repo = VacancyRepository(session)
+    vac = {"id": "dup1", "title": "Python Developer", "url": "https://hh.ru/vacancy/dup1"}
+
+    assert await repo.save_if_not_exists(vac, commit=False) is True
+    # Гонка оконного и force-парсинга: вторая вставка той же вакансии
+    # внутри той же транзакции не должна ронять вызывающего.
+    assert await repo.save_if_not_exists(vac, commit=False) is False
+    await session.commit()
+
+
 @pytest.mark.pg
 async def test_vacancy_repo_get_random_unresponded(session: AsyncSession, test_account, monkeypatch):
     # Устанавливаем настройки, чтобы вакансия гарантированно подходила

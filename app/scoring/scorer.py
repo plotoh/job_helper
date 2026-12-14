@@ -1,9 +1,6 @@
 # app/scoring/scorer.py
 import logging
-from datetime import datetime
 from typing import Any, Dict, Optional
-
-from app.utils.time_utils import as_utc_naive, utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +78,8 @@ class VacancyScorer:
     def compute(self, vacancy: dict) -> int:
         """
         Релевантность вакансии: 0-100.
-        Свежесть НЕ учитывается — она отдельно в compute_freshness().
+        Свежесть НЕ учитывается — она отдельной шкалой считается в SQL
+        при выборке вакансий (см. _FRESHNESS_SQL в vacancy_repo).
         """
         score = 0.0
         found_keywords = set()
@@ -124,37 +122,3 @@ class VacancyScorer:
                 break
 
         return int(min(100, max(0, score)))
-
-    def compute_freshness(self, created_at) -> int:
-        """
-        Отдельная шкала свежести: 0-100.
-        Сегодня → 100, вчера → 90, позавчера → 85, 3 дня → 75, 7+ → 0.
-        """
-        if not created_at:
-            return 0
-
-        if isinstance(created_at, str):
-            try:
-                created_at = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
-            except Exception:
-                return 0
-
-        # В БД время хранится как naive UTC — приводим к нему
-        created_at_naive = as_utc_naive(created_at)
-
-        now = utc_now_naive()
-        days_ago = (now - created_at_naive).days
-
-        if days_ago <= 0:
-            return 100
-        if days_ago == 1:
-            return 90
-        if days_ago == 2:
-            return 85
-        if days_ago == 3:
-            return 75
-        if days_ago >= 7:
-            return 0
-
-        # Линейная интерполяция между 3 днями (75) и 7 днями (0)
-        return max(0, int(round(75 * (7 - days_ago) / 4)))

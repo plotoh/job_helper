@@ -10,6 +10,7 @@ from app.db import AsyncSessionLocal, init_db
 from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import AccountStateRepository
 from app.hh_client.browser_manager import BrowserManager
+from app.hh_client.cookie_loader import check_cookies_unique
 from app.scheduler.account_worker import AccountWorker
 from app.scheduler.daily_planner import ensure_daily_state
 from app.scheduler.healthcheck import HEARTBEAT_FILE
@@ -103,44 +104,7 @@ class Worker:
                 logger.info("✅ Принудительный парсинг завершён, флаг сброшен")
 
     def _check_cookies_unique(self, accounts) -> None:
-        """
-        Sanity check: не загружены ли одинаковые cookies под разные аккаунты.
-        Читает hhul из каждого файла cookies и логирует коллизии.
-        """
-        logger = logging.getLogger(__name__)
-        hhul_map = {}  # hhul → "account_id (tg_username)"
-
-        for acc in accounts:
-            cookies_file = Path(settings.COOKIES_DIR) / f"{acc.tg_username}.txt"
-            if not cookies_file.exists():
-                continue
-            try:
-                with open(cookies_file, encoding="utf-8") as f:
-                    for line in f:
-                        parts = line.strip().split("\t")
-                        if len(parts) >= 7 and parts[5] == "hhul":
-                            hhul = parts[6].strip()
-                            if not hhul:
-                                continue
-                            label = f"{acc.id} ({acc.tg_username})"
-                            if hhul in hhul_map:
-                                logger.error(
-                                    f"❌ КРИТИЧНО: cookies {label} и {hhul_map[hhul]} "
-                                    f"имеют одинаковый hhul={hhul[:8]}..."
-                                )
-                            else:
-                                hhul_map[hhul] = label
-                            break
-            except Exception as e:
-                logger.warning(f"Не удалось прочитать cookies {cookies_file}: {e}")
-
-        if hhul_map and len(hhul_map) < len(accounts):
-            logger.warning(
-                f"⚠️ Найдено {len(hhul_map)} уникальных hhul для {len(accounts)} аккаунтов. "
-                "Проверьте файлы cookies!"
-            )
-        else:
-            logger.info(f"✅ Cookies проверены: {len(hhul_map)} уникальных hhul")
+        check_cookies_unique(accounts, Path(settings.COOKIES_DIR))
 
     async def start(self):
         logger = logging.getLogger(__name__)

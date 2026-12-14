@@ -1,10 +1,8 @@
 # app/hh_client/vacancy_filter.py
 import re
 
-from app.hh_client.base_interfaces import IVacancyFilter
 
-
-class VacancyFilter(IVacancyFilter):
+class VacancyFilter:
     INCLUDE_PATTERNS = [
         r'python', r'питон',
         r'back[\s-]?end', r'бэкенд',
@@ -81,6 +79,3 @@ class VacancyFilter(IVacancyFilter):
 
     def _matches_include(self, title_lower: str) -> bool:
         return any(re.search(p, title_lower) for p in self.INCLUDE_PATTERNS)
-
-    def is_match(self, title: str) -> bool:
-        return self.categorize(title) == 'regular'
