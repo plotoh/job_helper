@@ -1,0 +1,111 @@
+# app/web/routes/stats.py
+"""GET /api/stats и GET /metrics (Prometheus text)."""
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends
+from fastapi.responses import PlainTextResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import stats as db_stats
+from app.db.repositories.account_repo import AccountRepository
+from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
+from app.web.deps import get_session
+
+router = APIRouter()
+
+
+@router.get("/api/stats")
+async def api_stats(session: AsyncSession = Depends(get_session)):
+    total_vacancies = await db_stats.count_total_vacancies(session)
+    actual_vacancies = await db_stats.count_actual_vacancies(session)
+    total_accounts = await db_stats.count_accounts(session)
+
+    today = msk_now().date()
+    start_of_day = msk_day_start_utc_naive(today)
+    responses_success, responses_unknown = await db_stats.responses_today(
+        session, start_of_day
+    )
+    errors_today_total = await db_stats.errors_since(session, start_of_day)
+
+    states, response_counts, error_counts = await db_stats.accounts_daily_breakdown(
+        session, today, start_of_day
+    )
+
+    accounts = await AccountRepository(session).list_all()
+    accounts_data = []
+    for acc in accounts:
+        acc_id = int(acc.id)  # legacy Column-модель: id типизирован как Column[int]
+        state = states.get(acc_id)
+        resp_acc, unknown_acc, tests_acc = db_stats.responses_for_account(
+            response_counts, acc_id
+        )
+        accounts_data.append({
+            "id": acc.id,
+            "username": acc.tg_username,
+            "resume_id": acc.resume_id,
+            "is_enabled": acc.is_enabled,
+            "done": state.done_count if state else 0,
+            "limit": state.daily_limit if state else "?",
+            "status": state.status if state else "no data",
+            "pause_until": (
+                to_msk(state.pause_until).isoformat()
+                if state and state.pause_until else None
+            ),
+            "manual_override": bool(state.manual_override) if state else False,
+            "responses_today": resp_acc,
+            "unknown_today": unknown_acc,
+            "tests_today": tests_acc,
+            "errors_today": error_counts.get(acc_id, 0),
+        })
+
+    return {
+        "vacancies_total": total_vacancies,
+        "vacancies_actual": actual_vacancies,
+        "accounts_total": total_accounts,
+        "responses_today": responses_success,
+        "unknown_today": responses_unknown,
+        "errors_today": errors_today_total,
+        "accounts": accounts_data,
+    }
+
+
+@router.get("/metrics")
+async def metrics(session: AsyncSession = Depends(get_session)):
+    """Минимальные метрики в формате Prometheus (без внешних зависимостей)."""
+    now = utc_now_naive()
+    today = msk_now().date()
+    start_of_day = msk_day_start_utc_naive(today)
+    hour_ago = now - timedelta(hours=1)
+
+    accounts_total = await db_stats.count_accounts(session)
+    vacancies_actual = await db_stats.count_actual_vacancies(session)
+    responses_success, responses_unknown = await db_stats.responses_today(
+        session, start_of_day
+    )
+    errors_last_hour = await db_stats.errors_since(session, hour_ago)
+    auth_errors_last_hour = await db_stats.errors_since(
+        session, hour_ago, error_type="auth"
+    )
+    last_parsing = await db_stats.last_parsing_at(session)
+    parsing_age = (
+        max(0.0, (now - last_parsing).total_seconds())
+        if last_parsing else -1.0
+    )
+
+    lines = [
+        "# HELP hhparser_accounts_total Количество аккаунтов",
+        "# TYPE hhparser_accounts_total gauge",
+        f"hhparser_accounts_total {accounts_total}",
+        "# TYPE hhparser_vacancies_actual gauge",
+        f"hhparser_vacancies_actual {vacancies_actual}",
+        "# TYPE hhparser_responses_today gauge",
+        f'hhparser_responses_today{{outcome="success"}} {responses_success}',
+        f'hhparser_responses_today{{outcome="unknown"}} {responses_unknown}',
+        "# TYPE hhparser_response_errors_last_hour gauge",
+        f"hhparser_response_errors_last_hour {errors_last_hour}",
+        "# TYPE hhparser_auth_errors_last_hour gauge",
+        f"hhparser_auth_errors_last_hour {auth_errors_last_hour}",
+        "# TYPE hhparser_last_parsing_age_seconds gauge",
+        f"hhparser_last_parsing_age_seconds {parsing_age:.0f}",
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n")

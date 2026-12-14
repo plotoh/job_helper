@@ -31,25 +31,22 @@ async def web_factory(mocker):
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
 
-    class _Ctx:
-        async def __aenter__(self):
-            self.session = factory()
-            return self.session
-
-        async def __aexit__(self, *exc):
-            await self.session.close()
-            return False
-
-    mocker.patch("app.web.main.AsyncSessionLocal", lambda: _Ctx())
     yield factory
     await engine.dispose()
 
 
 @pytest.fixture
 def client(web_factory):
+    from app.web.deps import get_session
     from app.web.main import app
 
-    return TestClient(app)
+    async def _override():
+        async with web_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _override
+    yield TestClient(app)
+    app.dependency_overrides.clear()
 
 
 async def _seed_account(factory, account_id=1):

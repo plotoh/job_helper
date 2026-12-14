@@ -19,11 +19,11 @@ import os
 import sys
 from datetime import timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import select
 
 from app.db import AsyncSessionLocal
-from app.db.models import AccountVacancy, ParsingLog, ResponseError
-from app.hh_client.response_status import SUCCESS_STATUSES
+from app.db import stats as db_stats
+from app.db.models import ResponseError
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, utc_now_naive
 
 MAX_PARSING_AGE_HOURS = float(os.environ.get("ALERT_MAX_PARSING_AGE_HOURS", "6"))
@@ -37,30 +37,14 @@ async def _collect() -> tuple[list[dict], dict]:
     start_of_day = msk_day_start_utc_naive(today)
     hour_ago = now - timedelta(hours=1)
 
-    not_unknown = or_(
-        ResponseError.error_type.is_(None),
-        ResponseError.error_type != "outcome_unknown",
-    )
-
     async with AsyncSessionLocal() as session:
-        last_parsing = (await session.execute(
-            select(func.max(ParsingLog.finished_at))
-        )).scalar() or (await session.execute(
-            select(func.max(ParsingLog.started_at))
-        )).scalar()
+        last_parsing = await db_stats.last_parsing_at(session)
 
-        responses_success = (await session.execute(
-            select(func.count(AccountVacancy.hh_id)).where(
-                AccountVacancy.response_date >= start_of_day,
-                AccountVacancy.response_status.in_(SUCCESS_STATUSES),
-            )
-        )).scalar() or 0
+        responses_success, _unknown = await db_stats.responses_today(
+            session, start_of_day
+        )
 
-        errors_last_hour = (await session.execute(
-            select(func.count(ResponseError.id)).where(
-                ResponseError.created_at >= hour_ago, not_unknown
-            )
-        )).scalar() or 0
+        errors_last_hour = await db_stats.errors_since(session, hour_ago)
 
         recent_types = (await session.execute(
             select(ResponseError.error_type)

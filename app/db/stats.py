@@ -1,0 +1,162 @@
+# app/db/stats.py
+"""Общие статистические запросы: web (/api/stats, /metrics), ops_report, check_alerts.
+
+Раньше эти запросы были скопированы в трёх местах и расходились
+(например, фильтр outcome_unknown). Теперь единый источник.
+"""
+from datetime import date, datetime
+from typing import Dict, Optional, Tuple
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import (
+    Account,
+    AccountDailyState,
+    AccountVacancy,
+    ParsingLog,
+    ResponseError,
+    Vacancy,
+)
+from app.hh_client.response_status import SUCCESS_STATUSES
+
+# outcome_unknown — не ошибка, а отдельная категория (у неё свой счётчик).
+# NULL-типы тоже ошибки, поэтому нужен is_(None), а не просто !=.
+NOT_UNKNOWN_ERROR = or_(
+    ResponseError.error_type.is_(None),
+    ResponseError.error_type != "outcome_unknown",
+)
+
+_UNKNOWN_STATUS = "outcome_unknown"
+
+
+async def count_total_vacancies(session: AsyncSession) -> int:
+    return (
+        await session.execute(select(func.count(Vacancy.hh_id)))
+    ).scalar() or 0
+
+
+async def count_accounts(session: AsyncSession) -> int:
+    return (await session.execute(select(func.count(Account.id)))).scalar() or 0
+
+
+async def count_actual_vacancies(session: AsyncSession) -> int:
+    return (
+        await session.execute(
+            select(func.count(Vacancy.hh_id)).where(Vacancy.is_actual == True)  # noqa: E712
+        )
+    ).scalar() or 0
+
+
+async def responses_today(
+    session: AsyncSession, start_of_day: datetime
+) -> Tuple[int, int]:
+    """(успешные, outcome_unknown) за период с start_of_day, одним запросом."""
+    statuses = set(SUCCESS_STATUSES) | {_UNKNOWN_STATUS}
+    rows = (
+        await session.execute(
+            select(AccountVacancy.response_status, func.count())
+            .where(
+                AccountVacancy.response_date >= start_of_day,
+                AccountVacancy.response_status.in_(statuses),
+            )
+            .group_by(AccountVacancy.response_status)
+        )
+    ).all()
+    success = sum(int(count) for status, count in rows if status in SUCCESS_STATUSES)
+    unknown = sum(int(count) for status, count in rows if status == _UNKNOWN_STATUS)
+    return success, unknown
+
+
+async def errors_since(
+    session: AsyncSession, since: datetime, *, error_type: Optional[str] = None
+) -> int:
+    """Ошибки с since; без error_type — все, кроме outcome_unknown."""
+    conditions = [ResponseError.created_at >= since]
+    if error_type is None:
+        conditions.append(NOT_UNKNOWN_ERROR)
+    else:
+        conditions.append(ResponseError.error_type == error_type)
+    return (
+        await session.execute(
+            select(func.count(ResponseError.id)).where(*conditions)
+        )
+    ).scalar() or 0
+
+
+async def last_parsing_at(session: AsyncSession) -> Optional[datetime]:
+    last = (
+        await session.execute(select(func.max(ParsingLog.finished_at)))
+    ).scalar()
+    if last is None:
+        last = (
+            await session.execute(select(func.max(ParsingLog.started_at)))
+        ).scalar()
+    return last
+
+
+async def accounts_daily_breakdown(
+    session: AsyncSession, today: date, start_of_day: datetime
+) -> Tuple[Dict[int, AccountDailyState], Dict[Tuple[int, str], int], Dict[int, int]]:
+    """Разбивка по аккаунтам за день тремя запросами (без N+1 на аккаунт).
+
+    Возвращает (стейты на сегодня по account_id, счётчики откликов по
+    (account_id, статус), счётчики ошибок по account_id без outcome_unknown).
+    """
+    states = {
+        state.account_id: state
+        for state in (
+            await session.execute(
+                select(AccountDailyState).where(AccountDailyState.date == today)
+            )
+        )
+        .scalars()
+        .all()
+    }
+
+    counted_statuses = set(SUCCESS_STATUSES) | {_UNKNOWN_STATUS, "test_required"}
+    response_counts: Dict[Tuple[int, str], int] = {}
+    for account_id, status, count in (
+        await session.execute(
+            select(
+                AccountVacancy.account_id,
+                AccountVacancy.response_status,
+                func.count(),
+            )
+            .where(
+                AccountVacancy.response_date >= start_of_day,
+                AccountVacancy.response_status.in_(counted_statuses),
+            )
+            .group_by(AccountVacancy.account_id, AccountVacancy.response_status)
+        )
+    ).all():
+        response_counts[(account_id, status)] = int(count)
+
+    error_counts: Dict[int, int] = {}
+    for account_id, count in (
+        await session.execute(
+            select(ResponseError.account_id, func.count())
+            .where(
+                ResponseError.created_at >= start_of_day,
+                NOT_UNKNOWN_ERROR,
+            )
+            .group_by(ResponseError.account_id)
+        )
+    ).all():
+        error_counts[account_id] = int(count)
+
+    return states, response_counts, error_counts
+
+
+def responses_for_account(
+    response_counts: Dict[Tuple[int, str], int], account_id: int
+) -> Tuple[int, int, int]:
+    """(success, unknown, test_required) для аккаунта из разбивки."""
+    success = sum(
+        count
+        for (acc, status), count in response_counts.items()
+        if acc == account_id and status in SUCCESS_STATUSES
+    )
+    unknown = response_counts.get((account_id, _UNKNOWN_STATUS), 0)
+    tests = response_counts.get((account_id, "test_required"), 0)
+    return success, unknown, tests
