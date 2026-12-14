@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import PostgresDsn
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     TG_USERNAME: str = 'test_tg_username'
     PARSING_COOKIES_FILE: str = "cookies/parsing.txt"
     COOKIES_DIR: str = "cookies"
+    # Одинаковый hhul в cookies разных аккаунтов: warn — только лог,
+    # fail — остановить старт (аккаунты будут мешать друг другу).
+    COOKIES_DUPLICATE_POLICY: Literal["warn", "fail"] = "warn"
 
     # Playwright
     PLAYWRIGHT_HEADLESS: bool = True

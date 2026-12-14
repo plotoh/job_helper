@@ -410,6 +410,11 @@ class AccountWorker:
         self, v_id: str, v_title: str, v_url: str, *, error_type: str, details: str
     ) -> None:
         """Транзиентный сбой отклика: pending (retry), после лимита — failed."""
+        # auth_unknown — не сбой среды, а неопределённая авторизация: хватит
+        # одного повтора, чтобы не жечь вакансию вслепую (см. _do_response).
+        max_attempts = (
+            2 if error_type == "auth_unknown" else settings.MAX_RESPONSE_ATTEMPTS
+        )
         async with AsyncSessionLocal() as s2:
             error_repo = ResponseErrorRepository(s2)
             attempts = await error_repo.count_for_vacancy(
@@ -420,9 +425,9 @@ class AccountWorker:
                 error_type=error_type, commit=False,
             )
             # pending → reclaim через PENDING_TTL_MINUTES;
-            # после MAX_RESPONSE_ATTEMPTS — терминальный failed,
+            # после лимита — терминальный failed,
             # чтобы «отравленная» вакансия не крутилась бесконечно.
-            if attempts + 1 < settings.MAX_RESPONSE_ATTEMPTS:
+            if attempts + 1 < max_attempts:
                 retry_status = PENDING_STATUS
             else:
                 retry_status = ResponseStatus.FAILED.value
@@ -431,10 +436,23 @@ class AccountWorker:
             )
             await s2.commit()
         self.log.warning(
-            f"🔁 вакансия {v_id}: попытка {attempts + 1}/"
-            f"{settings.MAX_RESPONSE_ATTEMPTS}, статус {retry_status}"
+            f"🔁 вакансия {v_id}: попытка {attempts + 1}/{max_attempts}, "
+            f"статус {retry_status}"
         )
         await self._log_response(v_id, v_title, v_url, retry_status, details)
+
+    async def _stop_for_auth_review(self) -> None:
+        """Серия неопределённых авторизаций: остановить аккаунт до проверки cookies."""
+        today = msk_now().date()
+        async with AsyncSessionLocal() as s:
+            await AccountStateRepository(s).update_status(
+                self.account_id, today, 'paused', pause_until=None
+            )
+        self.log.critical(
+            "🛑 Авторизация не определяется 3 раза подряд — воркер аккаунта "
+            "остановлен. Проверьте cookies и перезапустите worker."
+        )
+        self.stop_event.set()
 
     async def _do_response(self, daily_limit: int, today):
         """
@@ -505,14 +523,19 @@ class AccountWorker:
             return
 
         if result.transient:
+            error_type = result.error_type or 'exception'
             self.log.warning(
                 f"🔁 transient failure на {v_id}: {result.details}"
             )
             await self._handle_transient_failure(
                 v_id, v_title, v_url,
-                error_type=result.error_type or 'exception',
+                error_type=error_type,
                 details=result.details,
             )
+            if error_type == 'auth_unknown':
+                self.auth_failures += 1
+                if self.auth_failures >= 3:
+                    await self._stop_for_auth_review()
             return
 
         response_status = result.status
@@ -561,7 +584,10 @@ class AccountWorker:
             label = ('✅ отклик с письмом'
                      if status_value == ResponseStatus.SUCCESS.value
                      else '⚠️ отклик без письма')
-            self.log.info(f"{label} на {v_id}, done {new_done}/{daily_limit}")
+            self.log.info(
+                f"{label} на {v_id}, done {'?' if new_done is None else new_done}"
+                f"/{daily_limit}"
+            )
             await self._log_response(v_id, v_title, v_url, status_value)
             return
 
@@ -595,11 +621,9 @@ class AccountWorker:
                                      'требуется авторизация hh.ru')
             self.auth_failures += 1
             if self.auth_failures >= 3:
-                self.log.error(
-                    "🔐 Cookies устарели — 3 подряд auth_required. Пауза 30 минут."
-                )
-                self.auth_failures = 0
-                await self._interruptible_sleep(1800, watch_pause=False)
+                # Пауза не поможет: cookies не станут валидными сами.
+                # Останавливаем аккаунт до ручного обновления cookies.
+                await self._stop_for_auth_review()
             return
 
         if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:

@@ -1,9 +1,10 @@
 # tests/test_db_defaults.py
 """Схемные дефолты: UTC-нормализация и NOT NULL счётчики вакансий."""
-from sqlalchemy import CheckConstraint, DateTime
+from sqlalchemy import CheckConstraint, DateTime, select
 from sqlalchemy.dialects import postgresql, sqlite
 
-from app.db.models import Base, Vacancy
+from app.db.database import seed_settings
+from app.db.models import Base, Setting, Vacancy
 from app.db.sql_defaults import utcnow
 
 
@@ -53,3 +54,12 @@ async def test_vacancy_insert_defaults_counters_to_zero(session):
     assert fetched.used_count == 0
     assert fetched.score == 0
     assert fetched.created_at is not None
+
+
+async def test_seed_settings_is_idempotent(session):
+    """Повторный сидинг не падает на дублях PK и не дублирует строки."""
+    await seed_settings(session)
+    await seed_settings(session)
+
+    keys = sorted((await session.execute(select(Setting.key))).scalars().all())
+    assert keys == ["force_parsing", "responses_enabled"]

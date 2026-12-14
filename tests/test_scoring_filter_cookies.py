@@ -1,8 +1,12 @@
 # tests/test_scoring_filter_cookies.py
 """Прямые тесты скорера, фильтра заголовков и загрузчика cookies."""
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
 from app.hh_client.cookie_loader import (
+    check_cookies_unique,
     load_cookies_from_netscape,
     load_cookies_full,
 )
@@ -96,3 +100,51 @@ def test_load_cookies_from_netscape(tmp_path):
 def test_load_cookies_missing_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_cookies_full(str(tmp_path / "absent.txt"))
+
+
+# --- check_cookies_unique ---
+
+def _write_hhul(tmp_path, name: str, hhul: str) -> None:
+    (tmp_path / f"{name}.txt").write_text(
+        f".hh.ru\tTRUE\t/\tFALSE\t0\thhul\t{hhul}\n", encoding="utf-8"
+    )
+
+
+def _two_accounts():
+    return [
+        SimpleNamespace(id=1, tg_username="a"),
+        SimpleNamespace(id=2, tg_username="b"),
+    ]
+
+
+def test_duplicate_cookies_warn_by_default(tmp_path):
+    _write_hhul(tmp_path, "a", "same-hhul")
+    _write_hhul(tmp_path, "b", "same-hhul")
+    log = Mock()
+
+    check_cookies_unique(_two_accounts(), tmp_path, log=log, policy="warn")
+
+    messages = [str(call) for call in log.warning.call_args_list]
+    assert any("КРИТИЧНО" in message for message in messages)
+
+
+def test_duplicate_cookies_fail_policy_raises(tmp_path):
+    _write_hhul(tmp_path, "a", "same-hhul")
+    _write_hhul(tmp_path, "b", "same-hhul")
+
+    with pytest.raises(ValueError, match="Одинаковые cookies"):
+        check_cookies_unique(
+            _two_accounts(), tmp_path, log=Mock(), policy="fail"
+        )
+
+
+def test_unique_cookies_do_not_warn(tmp_path):
+    _write_hhul(tmp_path, "a", "hhul-a")
+    _write_hhul(tmp_path, "b", "hhul-b")
+    log = Mock()
+
+    check_cookies_unique(_two_accounts(), tmp_path, log=log, policy="fail")
+
+    assert not any(
+        "КРИТИЧНО" in str(call) for call in log.warning.call_args_list
+    )

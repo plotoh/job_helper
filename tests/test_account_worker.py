@@ -275,3 +275,75 @@ async def test_transient_result_retries_as_pending(worker, mocker, fake_session)
     assert last.kwargs["status"] == "pending"
     assert err_repo.add.await_args.kwargs["error_type"] == "exception"
     fake_session.commit.assert_awaited_once()
+
+
+def _prepare_auth_unknown(worker, mocker, err_repo):
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(
+            status=ResponseStatus.FAILED,
+            error_type="auth_unknown",
+            details="не удалось определить статус авторизации",
+            transient=True,
+        )
+    )
+    return vac_repo
+
+
+async def test_auth_unknown_retries_once_then_failed(worker, mocker, fake_session):
+    """Неопределённая авторизация: один повтор, затем терминальный failed."""
+    err_repo = mocker.AsyncMock()
+    err_repo.count_for_vacancy.return_value = 0
+    vac_repo = _prepare_auth_unknown(worker, mocker, err_repo)
+
+    await worker._do_response(10, date.today())
+    assert vac_repo.mark_responded.await_args.kwargs["status"] == "pending"
+
+    err_repo.count_for_vacancy.return_value = 1
+    await worker._do_response(10, date.today())
+    assert vac_repo.mark_responded.await_args.kwargs["status"] == (
+        ResponseStatus.FAILED.value
+    )
+
+
+async def test_three_auth_unknowns_stop_account(worker, mocker, fake_session):
+    """Серия из 3 auth_unknown останавливает аккаунт на ручную проверку cookies."""
+    err_repo = mocker.AsyncMock()
+    err_repo.count_for_vacancy.return_value = 0
+    _prepare_auth_unknown(worker, mocker, err_repo)
+    stop = mocker.patch.object(worker, "_stop_for_auth_review", AsyncMock())
+
+    for expected in (1, 2):
+        await worker._do_response(10, date.today())
+        assert worker.auth_failures == expected
+        stop.assert_not_awaited()
+
+    await worker._do_response(10, date.today())
+    assert worker.auth_failures == 3
+    stop.assert_awaited_once()
+
+
+async def test_stop_for_auth_review_pauses_account(worker, mocker, fake_session):
+    state_repo = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+
+    await worker._stop_for_auth_review()
+
+    args, kwargs = state_repo.update_status.await_args
+    assert args[2] == 'paused'
+    assert kwargs == {'pause_until': None}
+    assert worker.stop_event.is_set()

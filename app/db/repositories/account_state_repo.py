@@ -1,3 +1,4 @@
+import logging
 from datetime import date
 from typing import Any, Dict, Optional
 
@@ -6,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AccountDailyState
 from app.db.sql_defaults import utcnow
+
+logger = logging.getLogger(__name__)
 
 # Sentinel для различения "не передано" и "передано None"
 _UNSET = object()
@@ -49,8 +52,15 @@ class AccountStateRepository:
             await self.session.refresh(new_state)
             return new_state
 
-    async def increment_done(self, account_id: int, today: date, commit: bool = True) -> int:
-        """Увеличить счётчик выполненных откликов на 1 и вернуть новое значение"""
+    async def increment_done(
+        self, account_id: int, today: date, commit: bool = True
+    ) -> Optional[int]:
+        """Увеличить счётчик выполненных откликов на 1 и вернуть новое значение.
+
+        None — строки состояния на этот день нет (например, отклик завершился
+        сразу после полуночи, до создания стейта планировщиком). Не роняем
+        транзакцию записи результата: отклик уже состоялся, терять его нельзя.
+        """
         stmt = (
             update(AccountDailyState)
             .where(
@@ -63,9 +73,15 @@ class AccountStateRepository:
             .returning(AccountDailyState.done_count)
         )
         result = await self.session.execute(stmt)
+        new_done = result.scalar_one_or_none()
+        if new_done is None:
+            logger.error(
+                "increment_done: нет account_daily_state для account_id=%s на %s",
+                account_id, today,
+            )
         if commit:
             await self.session.commit()
-        return result.scalar_one()
+        return new_done
 
     async def update_status(
             self,

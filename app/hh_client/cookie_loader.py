@@ -1,6 +1,8 @@
 import logging
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +67,20 @@ def load_cookies_full(file_path: str) -> List[dict]:
     return cookies_list
 
 
-def check_cookies_unique(accounts, cookies_dir, log=None) -> None:
+def check_cookies_unique(
+    accounts, cookies_dir, log=None, policy: Optional[str] = None
+) -> None:
     """
     Sanity check: не загружены ли одинаковые cookies под разные аккаунты.
     Читает hhul из каждого файла cookies и логирует коллизии.
+
+    policy: "warn" (по умолчанию) — только предупреждение,
+    "fail" — ValueError, чтобы не запускать аккаунты с общими cookies.
     """
     log = log or logger
+    policy = policy or settings.COOKIES_DUPLICATE_POLICY
     hhul_map: Dict[str, str] = {}  # hhul → "account_id (tg_username)"
+    duplicates: List[str] = []
 
     for acc in accounts:
         cookies_file = Path(cookies_dir) / f"{acc.tg_username}.txt"
@@ -87,8 +96,8 @@ def check_cookies_unique(accounts, cookies_dir, log=None) -> None:
                             continue
                         label = f"{acc.id} ({acc.tg_username})"
                         if hhul in hhul_map:
-                            log.error(
-                                f"❌ КРИТИЧНО: cookies {label} и {hhul_map[hhul]} "
+                            duplicates.append(
+                                f"cookies {label} и {hhul_map[hhul]} "
                                 f"имеют одинаковый hhul={hhul[:8]}..."
                             )
                         else:
@@ -96,6 +105,13 @@ def check_cookies_unique(accounts, cookies_dir, log=None) -> None:
                         break
         except Exception as e:
             log.warning(f"Не удалось прочитать cookies {cookies_file}: {e}")
+
+    for message in duplicates:
+        log.warning(f"⚠️ КРИТИЧНО: {message}")
+    if duplicates and policy == "fail":
+        raise ValueError(
+            "Одинаковые cookies у разных аккаунтов: " + "; ".join(duplicates)
+        )
 
     if hhul_map and len(hhul_map) < len(accounts):
         log.warning(

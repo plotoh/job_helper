@@ -77,6 +77,32 @@ class TransientResponseError(Exception):
     """
 
 
+class AuthUndeterminedError(TransientResponseError):
+    """Ни формы логина, ни маркеров профиля — авторизацию определить нельзя.
+
+    Транзиентный сбой с отдельным error_type: воркер повторяет его один раз,
+    а после серии таких событий останавливает аккаунт на ручную проверку
+    cookies (иначе отклики уходили бы «в никуда» как outcome_unknown).
+    """
+
+
+# Терминальный признак только один: локатор не найден (селектор устарел или
+# элемента нет в DOM). Всё остальное — таймауты, target closed, net::ERR,
+# strict mode violation — транзиентно: после повтора/перезагрузки страница
+# может успеть отрисоваться, а повтор ограничен MAX_RESPONSE_ATTEMPTS.
+_TERMINAL_ERROR_MARKERS = (
+    "resolved to 0 elements",
+    "no element",
+    "locator not found",
+)
+
+
+def is_permanent_response_error(error: BaseException) -> bool:
+    """True — локатор не найден, повтор не поможет."""
+    text = str(error).lower()
+    return any(marker in text for marker in _TERMINAL_ERROR_MARKERS)
+
+
 class HHResponseService(IResponseService):
     _last_debug_screenshot: str | None = None
 
@@ -386,6 +412,15 @@ class HHResponseService(IResponseService):
         self._last_debug_screenshot = None
         try:
             raw = await self._respond_to_vacancy(vacancy_url, resume_id, message, context)
+        except AuthUndeterminedError as e:
+            logger.error("❓ Авторизация не определена: %s", e)
+            return ResponseResult(
+                status=ResponseStatus.FAILED,
+                error_type="auth_unknown",
+                details=str(e),
+                transient=True,
+                screenshot=self._last_debug_screenshot,
+            )
         except TransientResponseError as e:
             logger.error("❌ Транзиентный сбой отклика: %s", e)
             return ResponseResult(
@@ -432,27 +467,35 @@ class HHResponseService(IResponseService):
                 await self._dump_page_debug(page, "not_logged_in")
                 return 'auth_required'
             if logged_in is None:
-                logger.warning("⚠️ Статус авторизации не определён — продолжаем")
-            logger.info("🔬 [diag] авторизация OK")
+                # Гадать нельзя: если сессия истекла, а вёрстка не показала
+                # форму логина, отклик уйдёт «в никуда» и станет терминальным
+                # outcome_unknown — вакансия и квота сгорят. Поэтому это
+                # транзиентный сбой: один повтор, затем failed, а серия из 3
+                # подряд останавливает аккаунт (см. AccountWorker._do_response).
+                await self._dump_page_debug(page, "auth_undetermined")
+                raise AuthUndeterminedError(
+                    "не удалось определить статус авторизации"
+                )
+            logger.debug("🔬 [diag] авторизация OK")
 
             # --- Уже откликались ---
             if await page.locator(ATTACH_LETTER_SELECTOR).count() > 0:
-                logger.info("🔬 [diag] есть кнопка 'Приложить' → _attach_cover_letter")
+                logger.debug("🔬 [diag] есть кнопка 'Приложить' → _attach_cover_letter")
                 return await self._attach_cover_letter(page, message)
-            logger.info("🔬 [diag] 'Приложить' нет")
+            logger.debug("🔬 [diag] 'Приложить' нет")
 
             # --- Архив ---
             if await self._is_vacancy_archived(page):
                 logger.info("📦 Вакансия в архиве — пропускаем")
                 return 'vacancy_archived'
-            logger.info("🔬 [diag] архив: нет")
+            logger.debug("🔬 [diag] архив: нет")
 
             # --- Требует логин (форма входа на странице) ---
             if await self._is_login_required(page):
                 logger.warning("🔐 HH запросил авторизацию — пропускаем вакансию")
                 await self._dump_page_debug(page, "login_required")
                 return 'auth_required'
-            logger.info("🔬 [diag] login-form: нет")
+            logger.debug("🔬 [diag] login-form: нет")
 
             # --- Ищем кнопку отклика ---
             respond_button = None
@@ -477,20 +520,20 @@ class HHResponseService(IResponseService):
                 return 'failed'
 
             # --- КЛИК с явным таймаутом ---
-            logger.info("🔬 [diag] кликаем по кнопке отклика (timeout 15s)...")
+            logger.debug("🔬 [diag] кликаем по кнопке отклика (timeout 15s)...")
             try:
                 await respond_button.click(timeout=15000)
-                logger.info("🔬 [diag] клик завершён")
+                logger.debug("🔬 [diag] клик завершён")
             except Exception as e:
                 logger.error(f"❌ Клик не удался: {e}")
                 await self._dump_page_debug(page, "respond_click_failed")
                 return 'failed'
 
             await asyncio.sleep(3)
-            logger.info("🔬 [diag] sleep(3) прошёл, начинаем разбор модалок")
+            logger.debug("🔬 [diag] sleep(3) прошёл, начинаем разбор модалок")
 
             # --- Тест ---
-            logger.info("🔬 [diag] → _is_test_modal")
+            logger.debug("🔬 [diag] → _is_test_modal")
             try:
                 is_test = await asyncio.wait_for(
                     self._is_test_modal(page), timeout=10
@@ -499,14 +542,14 @@ class HHResponseService(IResponseService):
                 logger.error("⏱️ Таймаут 'тест-модалка' (>10s)")
                 await self._dump_page_debug(page, "timeout_test_modal")
                 return 'failed'
-            logger.info(f"🔬 [diag] тест: {is_test}")
+            logger.debug(f"🔬 [diag] тест: {is_test}")
 
             if is_test:
                 await self._dump_page_debug(page, "test_modal")
                 return 'test_required'
 
             # --- Модалка «другая страна» ---
-            logger.info("🔬 [diag] → _handle_other_country_modal")
+            logger.debug("🔬 [diag] → _handle_other_country_modal")
             try:
                 country_result = await asyncio.wait_for(
                     self._handle_other_country_modal(page), timeout=15
@@ -515,7 +558,7 @@ class HHResponseService(IResponseService):
                 logger.error("⏱️ Таймаут 'другая страна' (>15s)")
                 await self._dump_page_debug(page, "timeout_country_modal")
                 return 'failed'
-            logger.info(f"🔬 [diag] 'другая страна': {country_result}")
+            logger.debug(f"🔬 [diag] 'другая страна': {country_result}")
 
             if country_result == 'skipped':
                 return 'other_country_skipped'
@@ -523,29 +566,29 @@ class HHResponseService(IResponseService):
                 await asyncio.sleep(2)
 
             # --- Отклик без модалки → "Приложить письмо" ---
-            logger.info("🔬 [diag] проверяем 'Приложить' после клика")
+            logger.debug("🔬 [diag] проверяем 'Приложить' после клика")
             has_attach = await page.locator(ATTACH_LETTER_SELECTOR).count() > 0
-            logger.info(f"🔬 [diag] attach: {has_attach}")
+            logger.debug(f"🔬 [diag] attach: {has_attach}")
             if has_attach:
                 return await self._attach_cover_letter(page, message)
 
             # --- Модалка success ---
-            logger.info("🔬 [diag] проверяем success-модалку")
+            logger.debug("🔬 [diag] проверяем success-модалку")
             has_success = await page.locator(SUCCESS_SELECTORS[0]).count() > 0
-            logger.info(f"🔬 [diag] success: {has_success}")
+            logger.debug(f"🔬 [diag] success: {has_success}")
             if has_success:
                 if await page.locator(ATTACH_LETTER_SELECTOR).count() > 0:
                     return await self._attach_cover_letter(page, message)
                 return 'success'
 
             # --- Обычная форма с полем письма ---
-            logger.info("🔬 [diag] → _check_iframe")
+            logger.debug("🔬 [diag] → _check_iframe")
             frame = await self._check_iframe(page)
             page_for_field = frame if frame else page
 
-            logger.info("🔬 [diag] → _find_letter_field")
+            logger.debug("🔬 [diag] → _find_letter_field")
             letter_field = await self._find_letter_field(page_for_field)
-            logger.info(f"🔬 [diag] letter_field: {letter_field is not None}")
+            logger.debug(f"🔬 [diag] letter_field: {letter_field is not None}")
 
             if not letter_field:
                 if await page.locator('div[data-qa="resume-selector"]').count() > 0:
@@ -570,7 +613,7 @@ class HHResponseService(IResponseService):
                 return ResponseStatus.OUTCOME_UNKNOWN.value
 
             # --- Заполняем письмо ---
-            logger.info("🔬 [diag] заполняем поле письма")
+            logger.debug("🔬 [diag] заполняем поле письма")
             try:
                 await letter_field.click(timeout=5000)
                 await asyncio.sleep(0.5)
@@ -595,7 +638,7 @@ class HHResponseService(IResponseService):
                 logger.warning("❌ Кнопка отправки не найдена")
                 return 'failed'
 
-            logger.info("🔬 [diag] клик отправки")
+            logger.debug("🔬 [diag] клик отправки")
             await submit_button.click(timeout=10000)
             await asyncio.sleep(3)
 
@@ -609,6 +652,10 @@ class HHResponseService(IResponseService):
             return ResponseStatus.OUTCOME_UNKNOWN.value
 
         except Exception as e:
+            if is_permanent_response_error(e):
+                # Селектор/код: повтор не поможет — закрываем вакансию failed.
+                logger.error(f"💥 Постоянная ошибка отклика на {vacancy_url}: {e}")
+                return 'failed'
             logger.error(f"💥 Ошибка при отклике на {vacancy_url}: {e}")
             # Не терминальный failed: пусть воркер повторит в пределах
             # MAX_RESPONSE_ATTEMPTS (pending → reclaim по TTL).

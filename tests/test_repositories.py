@@ -46,6 +46,14 @@ async def test_increment_done(session: AsyncSession, test_account):
     assert new_done == 6
 
 
+async def test_increment_done_without_state_returns_none(
+    session: AsyncSession, test_account
+):
+    """Отклик завершился до создания дневного стейта — не роняем транзакцию."""
+    repo = AccountStateRepository(session)
+    assert await repo.increment_done(test_account.id, date.today()) is None
+
+
 async def test_mark_completed(session: AsyncSession, test_account):
     repo = AccountStateRepository(session)
     today = date.today()

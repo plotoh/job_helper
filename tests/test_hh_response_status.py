@@ -2,7 +2,14 @@
 """Честные статусы HHResponseService: без ложного успеха и без ложного логина."""
 from unittest.mock import AsyncMock
 
-from app.hh_client.hh_response import HHResponseService, TransientResponseError
+import pytest
+
+from app.hh_client.hh_response import (
+    AuthUndeterminedError,
+    HHResponseService,
+    TransientResponseError,
+    is_permanent_response_error,
+)
 from app.hh_client.response_status import ResponseStatus
 
 
@@ -111,3 +118,48 @@ async def test_transient_error_becomes_transient_result(mocker):
     assert result.transient is True
     assert result.error_type == "exception"
     assert "browser crashed" in result.details
+
+
+async def test_undetermined_auth_becomes_transient_auth_unknown(mocker):
+    """Ни логина, ни профиля → transient auth_unknown (воркер считает серию)."""
+    service = HHResponseService()
+    mocker.patch.object(
+        service,
+        "_respond_to_vacancy",
+        AsyncMock(side_effect=AuthUndeterminedError("не определить")),
+    )
+
+    result = await service.respond_to_vacancy(
+        "https://hh.ru/vacancy/1", "r", "m", mocker.Mock()
+    )
+
+    assert result.status == ResponseStatus.FAILED
+    assert result.transient is True
+    assert result.error_type == "auth_unknown"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Timeout 30000ms exceeded",
+        "Target closed",
+        "net::ERR_CONNECTION_RESET",
+        "strict mode violation: locator resolved to 2 elements",
+        "element is not attached to the DOM",
+    ],
+)
+def test_transient_errors_are_not_permanent(message):
+    """Таймауты/сеть/строгий режим — повторяем, а не закрываем вакансию."""
+    assert is_permanent_response_error(RuntimeError(message)) is False
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "locator resolved to 0 elements",
+        "no element found for selector",
+        "Locator not found",
+    ],
+)
+def test_locator_not_found_is_permanent(message):
+    assert is_permanent_response_error(RuntimeError(message)) is True
