@@ -56,7 +56,7 @@ class ParsingScheduler:
             async with AsyncSessionLocal() as session:
                 active = await SearchFilterRepository(session).get_active()
                 if active:
-                    return active.url
+                    return str(active.url)
         except Exception as e:
             logger.warning(f"Не удалось получить активный фильтр: {e}")
         return settings.HH_SEARCH_URL

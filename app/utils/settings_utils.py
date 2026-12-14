@@ -1,15 +1,20 @@
+from typing import Optional
+
 from sqlalchemy import select
 
 from app.db import AsyncSessionLocal
 from app.db.models import Setting
 
 
-async def get_setting(key: str, default: str = None) -> str:
+async def get_setting(key: str, default: Optional[str] = None) -> Optional[str]:
     async with AsyncSessionLocal() as session:
         stmt = select(Setting).where(Setting.key == key)
         result = await session.execute(stmt)
         setting = result.scalar_one_or_none()
-        return setting.value if setting else default
+        if setting:
+            # legacy Column-модель: value типизирован как Column[str]
+            return str(setting.value) if setting.value is not None else None
+        return default
 
 
 async def set_setting(key: str, value: str) -> None:

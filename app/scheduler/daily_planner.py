@@ -27,7 +27,7 @@ def generate_pauses(
     start_minutes = work_start_hour * 60 + work_start_minute
     end_minutes = work_end_hour * 60 + work_end_minute
 
-    pauses = []
+    pauses: List[Dict[str, str]] = []
     attempts = 0
     max_attempts = 1000
     while len(pauses) < pause_count and attempts < max_attempts:

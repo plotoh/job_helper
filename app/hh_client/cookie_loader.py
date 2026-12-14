@@ -71,7 +71,7 @@ def check_cookies_unique(accounts, cookies_dir, log=None) -> None:
     Читает hhul из каждого файла cookies и логирует коллизии.
     """
     log = log or logger
-    hhul_map = {}  # hhul → "account_id (tg_username)"
+    hhul_map: Dict[str, str] = {}  # hhul → "account_id (tg_username)"
 
     for acc in accounts:
         cookies_file = Path(cookies_dir) / f"{acc.tg_username}.txt"

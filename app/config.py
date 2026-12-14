@@ -1,6 +1,6 @@
 from typing import Optional
 
-from pydantic import PostgresDsn, computed_field
+from pydantic import PostgresDsn
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -86,7 +86,6 @@ class Settings(BaseSettings):
     HEARTBEAT_MAX_AGE: int = 120
 
 
-    @computed_field
     @property
     def database_dsn(self) -> PostgresDsn:
         if self.DB_DSN:

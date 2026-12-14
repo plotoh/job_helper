@@ -1,6 +1,7 @@
 # app/db/repositories/vacancy_repo.py
 import logging
 from datetime import timedelta
+from typing import Any
 
 from sqlalchemy import (
     and_,
@@ -153,7 +154,7 @@ class VacancyRepository(IVacancyRepository):
             levels.append('senior')
 
         # literal_column — обёртка, у которой есть .desc()
-        freshness_expr = literal_column(_FRESHNESS_SQL)
+        freshness_expr: Any = literal_column(_FRESHNESS_SQL)
 
         # NOT EXISTS: вакансия уже закрыта для этого аккаунта.
         # Терминальные статусы — навсегда; pending — только пока «в полёте».

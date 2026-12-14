@@ -37,7 +37,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
         await page_utils.dump_page_debug(page, f"detail_fail_{vac_id}", screenshot=False)
 
     async def parse(self, url: str, context: BrowserContext) -> Dict[str, Any]:
-        details = {
+        details: Dict[str, Any] = {
             "salary": None,
             "experience": None,
             "work_format": None,
@@ -100,6 +100,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                         break
 
             # Навыки
+            skills: list = details["skills"]
             skill_list = page.locator('[data-qa="vacancy-skill-list"]')
             if await skill_list.count() > 0:
                 skill_items = skill_list.locator('[data-qa="bloko-tag__text"]')
@@ -107,14 +108,14 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                 for i in range(count):
                     skill_text = await skill_items.nth(i).text_content()
                     if skill_text:
-                        details["skills"].append(skill_text.strip())
+                        skills.append(skill_text.strip())
             else:
                 all_tags = page.locator('[data-qa="bloko-tag__text"]')
                 count = await all_tags.count()
                 for i in range(count):
                     skill_text = await all_tags.nth(i).text_content()
                     if skill_text:
-                        details["skills"].append(skill_text.strip())
+                        skills.append(skill_text.strip())
 
             # Описание
             desc_elem = page.locator('[data-qa="vacancy-description"]')

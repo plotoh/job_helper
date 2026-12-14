@@ -22,16 +22,13 @@ python_version = "3.11"
 ignore_missing_imports = true
 warn_unused_ignores = false
 # Legacy declarative-модели (`Column(...)`) типизируют атрибуты инстанса как
-# `Column[T]`, из-за чего mypy ругается на присваивания и аргументы. Полный
-# переход на `Mapped[T]` — отдельный этап; пока глушим только эти коды, чтобы
-# CI ловил реальные ошибки (имена, импорты, вызовы).
+# `Column[T]`, из-за чего mypy ругается на присваивания и аргументы (44 и 66
+# ошибок при включении). Полный переход на `Mapped[T]` — отдельный этап;
+# пока глушим только эти два кода. union-attr/return-value/var-annotated/
+# prop-decorator уже включены обратно (исправлены все места).
 disable_error_code = [
     "assignment",
     "arg-type",
-    "union-attr",
-    "var-annotated",
-    "return-value",
-    "prop-decorator",  # pydantic: @computed_field поверх @property
 ]
 exclude = [
     "^\\.venv/",

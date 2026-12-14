@@ -104,7 +104,7 @@ async def accounts_daily_breakdown(
     (account_id, статус), счётчики ошибок по account_id без outcome_unknown).
     """
     states = {
-        state.account_id: state
+        int(state.account_id): state
         for state in (
             await session.execute(
                 select(AccountDailyState).where(AccountDailyState.date == today)
