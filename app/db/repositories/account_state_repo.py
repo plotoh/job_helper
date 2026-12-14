@@ -1,10 +1,11 @@
 from datetime import date
 from typing import Any, Dict, Optional
 
-from sqlalchemy import and_, func, select, update
+from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AccountDailyState
+from app.db.sql_defaults import utcnow
 
 # Sentinel для различения "не передано" и "передано None"
 _UNSET = object()
@@ -106,7 +107,7 @@ class AccountStateRepository:
                     AccountDailyState.date == today
                 )
             )
-            .values(status='completed', completed_at=func.now())
+            .values(status='completed', completed_at=utcnow())
         )
         await self.session.execute(stmt)
         await self.session.commit()

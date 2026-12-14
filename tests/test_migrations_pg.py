@@ -247,3 +247,92 @@ def test_downgrade_to_base_drops_schema(alembic_cfg):
         "SELECT to_regclass('public.vacancies') IS NOT NULL"
     ))
     assert has_vacancies is False
+
+def _column_meta(column: str) -> tuple[str, str | None]:
+    raw = asyncio.run(_scalar(
+        "SELECT is_nullable || '|' || coalesce(column_default, '') "
+        "FROM information_schema.columns "
+        f"WHERE table_name = 'vacancies' AND column_name = '{column}'"
+    ))
+    is_nullable, _, default = str(raw).partition("|")
+    return is_nullable, default or None
+
+
+def test_counters_are_not_null_with_zero_default(alembic_cfg):
+    asyncio.run(_reset_schema())
+    command.upgrade(alembic_cfg, "head")
+
+    for column in ("used_count", "score"):
+        is_nullable, default = _column_meta(column)
+        assert is_nullable == "NO", f"{column} всё ещё nullable"
+        assert default == "0", f"{column}: неожиданный default {default!r}"
+
+    checks = asyncio.run(_scalar(
+        "SELECT count(*) FROM pg_constraint WHERE contype = 'c' AND conname IN ("
+        "'ck_vacancies_used_count_non_negative', 'ck_vacancies_score_non_negative')"
+    ))
+    assert int(checks) == 2
+
+    # server_default срабатывает на raw-insert без счётчиков
+    asyncio.run(_execute(
+        "INSERT INTO vacancies (hh_id, title, url, level) "
+        "VALUES ('defaults', 't', 'u', 'regular')"
+    ))
+    assert asyncio.run(_scalar(
+        "SELECT used_count + score FROM vacancies WHERE hh_id = 'defaults'"
+    )) == 0
+
+    with pytest.raises(Exception, match="null value"):
+        asyncio.run(_execute(
+            "INSERT INTO vacancies (hh_id, title, url, level, used_count) "
+            "VALUES ('null-counter', 't', 'u', 'regular', NULL)"
+        ))
+    with pytest.raises(Exception, match="ck_vacancies_used_count_non_negative"):
+        asyncio.run(_execute(
+            "INSERT INTO vacancies (hh_id, title, url, level, used_count) "
+            "VALUES ('negative-counter', 't', 'u', 'regular', -1)"
+        ))
+
+
+async def _insert_vacancy_under_msk_session() -> None:
+    eng = create_async_engine(URL, poolclass=None)
+    try:
+        async with eng.begin() as conn:
+            await conn.execute(text("SET TIME ZONE 'Europe/Moscow'"))
+            await conn.execute(text(
+                "INSERT INTO vacancies (hh_id, title, url, level) "
+                "VALUES ('tz-check', 't', 'u', 'regular')"
+            ))
+    finally:
+        await eng.dispose()
+
+
+def test_created_at_default_is_utc_even_in_moscow_session(alembic_cfg):
+    """Raw-insert в сессии Europe/Moscow: created_at должен быть naive UTC."""
+    asyncio.run(_reset_schema())
+    command.upgrade(alembic_cfg, "head")
+    asyncio.run(_insert_vacancy_under_msk_session())
+
+    hours = asyncio.run(_scalar(
+        "SELECT EXTRACT(EPOCH FROM (created_at - (now() AT TIME ZONE 'UTC'))) / 3600.0 "
+        "FROM vacancies WHERE hh_id = 'tz-check'"
+    ))
+    assert abs(float(hours)) < 0.1, f"created_at не UTC: сдвиг {hours} ч"
+
+def test_0004_backfills_legacy_null_counters(alembic_cfg):
+    """Строка, вставленная в обход ORM с NULL-счётчиками, чинится миграцией."""
+    asyncio.run(_reset_schema())
+    command.upgrade(alembic_cfg, "0001_baseline")
+    asyncio.run(_execute(
+        "INSERT INTO vacancies (hh_id, title, url, level, used_count, score) "
+        "VALUES ('legacy-null', 't', 'u', 'regular', NULL, NULL)"
+    ))
+
+    command.upgrade(alembic_cfg, "head")
+
+    assert asyncio.run(_scalar(
+        "SELECT used_count + score FROM vacancies WHERE hh_id = 'legacy-null'"
+    )) == 0
+    assert asyncio.run(_scalar(
+        "SELECT count(*) FROM vacancies WHERE used_count IS NULL OR score IS NULL"
+    )) == 0

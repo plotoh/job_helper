@@ -89,4 +89,4 @@ def test_managed_indexes_match_0003_revision():
 
 def test_single_head_revision():
     heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
-    assert heads == ["0003_indexes"]
+    assert heads == ["0004_utc_defaults"]

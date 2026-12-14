@@ -4,6 +4,7 @@ from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import ResponseError, Vacancy
+from app.db.sql_defaults import utcnow
 
 
 class ResponseErrorRepository:
@@ -66,7 +67,7 @@ class ResponseErrorRepository:
         stmt = (
             update(ResponseError)
             .where(ResponseError.id.in_(error_ids))
-            .values(reported=True, reported_at=func.now())
+            .values(reported=True, reported_at=utcnow())
         )
         await self.session.execute(stmt)
         await self.session.commit()

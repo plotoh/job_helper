@@ -4,6 +4,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
@@ -13,10 +14,11 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import declarative_base
-from sqlalchemy.sql import func
 
+from app.db.sql_defaults import utcnow
 from app.utils.time_utils import utc_now_naive
 
 Base = declarative_base()
@@ -33,15 +35,23 @@ class Vacancy(Base):
     experience_max = Column(Integer, nullable=True)
     work_format = Column(String, nullable=True)
     skills = Column(JSON, nullable=True)  # список навыков в JSON
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=utcnow())
     is_actual = Column(Boolean, nullable=False, server_default='true')  # или default=True
-    used_count = Column(Integer, default=0)  # сколько аккаунтов уже откликнулось
+    # NOT NULL + server_default обязательны: legacy-строки с NULL выпадали
+    # из выборки (`NULL < MAX_USES` → UNKNOWN), см. миграцию 0004.
+    used_count = Column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     description = Column(Text, nullable=True)  # полное описание вакансии
-    score = Column(Integer, default=0)
+    score = Column(Integer, nullable=False, default=0, server_default=text("0"))
     level = Column(String(20), nullable=False, default='regular')
 
     __table_args__ = (
         Index('ix_vacancies_actual_created', 'is_actual', 'created_at'),
+        CheckConstraint(
+            'used_count >= 0', name='ck_vacancies_used_count_non_negative'
+        ),
+        CheckConstraint('score >= 0', name='ck_vacancies_score_non_negative'),
     )
 
 
@@ -53,9 +63,9 @@ class Account(Base):
     id = Column(BigInteger, primary_key=True)  # tg_id
     tg_username = Column(String, unique=True, nullable=True)
     resume_id = Column(String, nullable=False)
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=utcnow())
     updated_at = Column(
-        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+        DateTime, server_default=utcnow(), onupdate=utcnow(), nullable=False
     )
 
     # --- Активация ---
@@ -91,7 +101,7 @@ class AccountVacancy(Base):
     responded = Column(Boolean, default=False)
     response_status = Column(String, nullable=True)
     response_date = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=utcnow())
 
     __table_args__ = (
         Index('ix_account_vacancy_account_date', 'account_id', 'response_date'),
@@ -108,7 +118,7 @@ class ResponseError(Base):
     vacancy_id = Column(String, ForeignKey('vacancies.hh_id'), nullable=False)
     error_text = Column(String, nullable=False)
     error_type = Column(String, nullable=True)  # можно хранить тип: 'network', 'auth', 'response_failed' и т.п.
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=utcnow())
     reported = Column(Boolean, default=False)  # отправлено ли пользователю
     reported_at = Column(DateTime, nullable=True)  # когда отправлено
 
@@ -130,7 +140,7 @@ class AccountDailyState(Base):
     status = Column(String, default='pending')  # pending, active, paused, completed
     pause_until = Column(DateTime, nullable=True)  # если в паузе, до какого момента
     completed_at = Column(DateTime, nullable=True)  # когда завершён день (достигнут лимит или конец дня)
-    last_updated = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    last_updated = Column(DateTime, server_default=utcnow(), onupdate=utcnow())
     manual_override = Column(Boolean, default=False, server_default='false')
 
     # Индексы для быстрого поиска
@@ -162,7 +172,7 @@ class ParsingProgress(Base):
     id = Column(Integer, primary_key=True)
     search_url = Column(String, nullable=False, unique=True)  # или хеш, но для простоты сам URL
     last_page = Column(Integer, default=0)  # номер последней успешно обработанной страницы (0 – ещё не начинали)
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    updated_at = Column(DateTime, server_default=utcnow(), onupdate=utcnow())
 
 
 class FilteredOutVacancy(Base):
@@ -171,7 +181,7 @@ class FilteredOutVacancy(Base):
     title = Column(String, nullable=False)
     url = Column(String, nullable=False)
     filter_reason = Column(String, nullable=True)
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=utcnow())
 
 
 class SearchFilter(Base):

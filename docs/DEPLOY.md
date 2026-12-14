@@ -30,7 +30,57 @@
    docker exec -it hhparser_db psql -U user -d hhparser -c "SELECT version_num FROM alembic_version;"
    ```
 
-   Ожидается `0003_indexes`.
+   Ожидается `0004_utc_defaults`.
+
+## Что делает миграция `0004_utc_defaults`
+
+1. **Счётчики вакансий.** `vacancies.used_count` и `vacancies.score` раньше
+   были nullable без server_default: строка, вставленная в обход ORM (raw SQL,
+   старый `create_all`), получала `NULL`, а условие `used_count < MAX_USES`
+   для `NULL` даёт `UNKNOWN` — вакансия навсегда выпадала из откликов.
+   Миграция: NULL и отрицательные значения → `0`, `NOT NULL`,
+   `server_default='0'`, `CHECK (... >= 0)`. Перед backfill в лог пишется
+   количество NULL/отрицательных строк — если оно не 0, найдите путь записи
+   в обход моделей.
+
+2. **UTC-дефолты.** Все `server_default=func.now()` заменены на
+   `timezone('UTC', now())`: `func.now()` пишет время сессионного GUC
+   `timezone`, а не UTC. Дополнительно приложение выставляет
+   `timezone=UTC` на каждом соединении asyncpg (`app/db/database.py`),
+   поэтому и `onupdate`/`func.now()` в коде пишут naive-UTC.
+
+Проверка после миграции:
+
+```sql
+-- 1. Нет NULL и отрицательных
+SELECT count(*) FILTER (WHERE used_count IS NULL OR used_count < 0) AS bad
+FROM vacancies;
+
+-- 2. Дефолты теперь UTC-нормализованные
+SELECT column_name, column_default
+FROM information_schema.columns
+WHERE table_name = 'vacancies' AND column_name IN ('used_count', 'score', 'created_at');
+
+-- 3. Дефолт пишет UTC даже в МСК-сессии
+SET TIME ZONE 'Europe/Moscow';
+INSERT INTO vacancies (hh_id, title, url) VALUES ('tz-check', 't', 'u');
+SELECT created_at, now() AT TIME ZONE 'UTC' FROM vacancies WHERE hh_id = 'tz-check';
+-- created_at должен совпасть с UTC-now (±минута), а не +3 ч
+ROLLBACK;
+```
+
+### Dev-БД, созданная `create_all` до `0004`
+
+`app/db/migrate.py` штампует `head`, если схема совпадает по колонкам и
+индексам. Dev-БД, созданная старым `create_all`, получит штамп `0004` и
+пропустит `0004` (её изменения — nullable/дефолты/CHECK — классификатор не
+видит). На проде БД версионная (`alembic_version` есть), миграция применится
+штатно. Dev-БД проще сбросить и пересоздать из миграций:
+
+```bash
+docker compose down -v          # УДАЛИТ данные dev-БД
+docker compose up -d            # migrate создаст схему с нуля
+```
 
 ## Что делает миграция `0002_msk_to_utc`
 
