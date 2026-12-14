@@ -24,6 +24,7 @@ env/
 # Database
 *.db
 *.sqlite3
+backup_*.sql
 
 # Logs
 *.log

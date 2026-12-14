@@ -1,6 +1,0 @@
-aiogram~=3.26.0
-sqlalchemy~=2.0.48
-asyncpg
-pydantic-settings
-python-dotenv
-tzdata

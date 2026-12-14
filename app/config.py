@@ -8,7 +8,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        case_sensitive=False
+        case_sensitive=False,
+        # Устаревшие переменные в .env (например, от удалённого бота)
+        # не должны ронять старт приложения.
+        extra="ignore",
     )
 
     RESPONSES_ENABLED: bool = True  # по умолчанию включено
@@ -37,11 +40,6 @@ class Settings(BaseSettings):
 
     # Playwright
     PLAYWRIGHT_HEADLESS: bool = True
-
-    # Telegram bot settings
-    TELEGRAM_BOT_TOKEN: str = ""
-    TELEGRAM_ADMIN_ID: int = 0
-    TELEGRAM_USERS_IDS: str = ""
 
     # Параметры рабочего дня и пауз
     WORK_START_HOUR: int = 9
@@ -87,7 +85,6 @@ class Settings(BaseSettings):
     HEARTBEAT_FILE: str = "logs/heartbeat"
     HEARTBEAT_MAX_AGE: int = 120
 
-    BOT_ENABLED: bool = False  # телеграм-бот — легаси, по умолчанию выключен
 
     @computed_field
     @property

@@ -32,7 +32,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 RUN playwright install chromium
 
-# Только нужные воркеру пакеты: app/bot (легаси) и app/web в образ не попадают.
+# Только нужные воркеру пакеты: app/web в образ не попадает.
 COPY app/__init__.py ./app/__init__.py
 COPY app/config.py ./app/config.py
 COPY app/message_template.txt ./app/

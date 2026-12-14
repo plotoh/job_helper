@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir --upgrade pip
 COPY requirements-web.txt .
 RUN pip install --no-cache-dir -r requirements-web.txt
 
-# Только нужные вебу пакеты: app/bot и app/scheduler в образ не попадают.
+# Только нужные вебу пакеты: app/scheduler в образ не попадает.
 # app/scoring нужен: app/utils/update_vacancies импортирует VacancyScorer.
 COPY app/__init__.py ./app/__init__.py
 COPY app/config.py ./app/config.py

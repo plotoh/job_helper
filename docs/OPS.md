@@ -102,9 +102,6 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
    (уведомление, запись в файл, `curl` на healthchecks.io).
 2. **healthchecks.io / uptime-робот**: пинговать `/metrics` и проверять
    `hhparser_last_parsing_age_seconds`; отдельный чек — `/healthz`.
-3. **Telegram-бот (легаси)**: включить `BOT_ENABLED=true`, раскомментировать
-   сервис `bot` в `docker-compose.yaml`, собрать `Dockerfile.bot`.
-   Бот уже умеет считать `unknown`/ошибки раздельно.
 
 ## Типовые проблемы
 

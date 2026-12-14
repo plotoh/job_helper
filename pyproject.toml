@@ -5,7 +5,6 @@ exclude = [
     ".venv",
     "venv",
     "migrations/versions",
-    "app/bot",          # легаси: собирается отдельным образом, вне CI
     "scripts/test_respond.py",
     "scripts/test_respond_one.py",
 ]
@@ -36,7 +35,6 @@ disable_error_code = [
 ]
 exclude = [
     "^\\.venv/",
-    "^app/bot/",
     "^app/db/models\\.py$",  # legacy declarative-модели
     "^migrations/",
     "^tests/",
@@ -49,5 +47,5 @@ module = ["app.db.models"]
 ignore_errors = true
 
 [[tool.mypy.overrides]]
-module = ["playwright.*", "aiogram.*", "pytest_mock.*"]
+module = ["playwright.*", "pytest_mock.*"]
 ignore_missing_imports = true

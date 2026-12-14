@@ -115,31 +115,6 @@ services:
     volumes:
       - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs  # общий каталог логов с worker
 
-#  bot:
-#    dns:
-#      - 8.8.8.8
-#      - 1.1.1.1
-#    build:
-#      context: .
-#      dockerfile: Dockerfile.bot
-#    container_name: hhparser_bot
-#    command: python -m app.bot.bot
-#    restart: unless-stopped
-#    depends_on:
-#      postgres:
-#        condition: service_healthy
-#      migrate:
-#        condition: service_completed_successfully
-#    env_file: .env
-#    environment:
-#      BOT_ENABLED: ${BOT_ENABLED:-false}
-#      TZ: Europe/Moscow
-#      DB_HOST: postgres
-#      DB_PORT: 5432
-#      LOG_LEVEL: INFO
-#    volumes:
-#      - ./cookies:/app/cookies
-
   # Эксплуатационные скрипты внутри worker-образа (scripts/check_alerts.py,
   # scripts/ops_report.py): профиль выключен по умолчанию, запуск вручную:
   #   docker compose --profile ops run --rm ops
