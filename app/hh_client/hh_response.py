@@ -1,12 +1,11 @@
 # app/hh_client/hh_response.py
 import asyncio
 import logging
-from datetime import datetime
-from pathlib import Path
 
 from playwright.async_api import BrowserContext
 
 from app.config import settings
+from app.hh_client import page_utils
 from app.hh_client.interfaces import IResponseService
 from app.hh_client.response_result import ResponseResult
 from app.hh_client.response_status import ResponseStatus
@@ -84,17 +83,7 @@ class HHResponseService(IResponseService):
     # ---------- Служебные ----------
 
     async def _handle_dialogs(self, page):
-        try:
-            region_confirm = page.locator('button[data-qa="confirm-phone-region"]')
-            if await region_confirm.count() > 0:
-                await region_confirm.click()
-                await asyncio.sleep(1)
-            cookie_agree = page.locator('button[data-qa="cookies-policy-agree"]')
-            if await cookie_agree.count() > 0:
-                await cookie_agree.click()
-                await asyncio.sleep(1)
-        except Exception:
-            pass
+        await page_utils.handle_dialogs(page)
 
     async def _close_overlays(self, page):
         """Скрывает плавающие оверлеи (виджет чата и т.п.), мешающие кликам."""
@@ -153,95 +142,12 @@ class HHResponseService(IResponseService):
 
     async def _safe_click(self, locator, label: str = "element") -> bool:
         """Пробует 4 стратегии клика. True, если хоть одна сработала."""
-        try:
-            await locator.click(timeout=5000)
-            logger.info(f"✅ Обычный клик по {label}")
-            return True
-        except Exception as e:
-            logger.debug(f"Обычный клик по {label} не сработал: {e}")
-
-        try:
-            await locator.click(force=True, timeout=5000)
-            logger.warning(f"⚠️ force=True клик по {label}")
-            return True
-        except Exception as e:
-            logger.debug(f"force-клик по {label} не сработал: {e}")
-
-        try:
-            await locator.dispatch_event('click')
-            logger.warning(f"⚠️ dispatch_event('click') по {label}")
-            return True
-        except Exception as e:
-            logger.debug(f"dispatch_event по {label} не сработал: {e}")
-
-        try:
-            await locator.evaluate("el => el.click()")
-            logger.warning(f"⚠️ JS .click() по {label}")
-            return True
-        except Exception as e:
-            logger.debug(f"JS .click() по {label} не сработал: {e}")
-
-        return False
+        return await page_utils.safe_click(locator, label)
 
     async def _dump_page_debug(self, page, tag: str):
-        debug_dir = Path(settings.LOGS_DIR) / "debug"
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-        try:
-            # НЕ full_page — быстрее и не висит на анимациях
-            await page.screenshot(
-                path=str(debug_dir / f"{ts}_{tag}.png"),
-                full_page=False,
-                timeout=5000,
-            )
-            self._last_debug_screenshot = str(debug_dir / f"{ts}_{tag}.png")
-        except Exception as e:
-            logger.warning(f"Screenshot не сохранился: {e}")
-
-        try:
-            html = await page.content()
-            (debug_dir / f"{ts}_{tag}.html").write_text(html, encoding="utf-8")
-            logger.info(f"🖼️ Debug сохранён: {ts}_{tag}")
-        except Exception as e:
-            logger.warning(f"Не удалось сохранить debug: {e}")
-
-    # async def _dump_page_debug(self, page, tag: str):
-    #     debug_dir = Path("logs/debug")
-    #     debug_dir.mkdir(parents=True, exist_ok=True)
-    #     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    #     try:
-    #         await page.screenshot(path=str(debug_dir / f"{ts}_{tag}.png"), full_page=True)
-    #         html = await page.content()
-    #         (debug_dir / f"{ts}_{tag}.html").write_text(html, encoding="utf-8")
-    #         logger.info(f"🖼️ Debug сохранён: {ts}_{tag}")
-    #     except Exception as e:
-    #         logger.warning(f"Не удалось сохранить debug: {e}")
-    #         return
-    #
-    #     # Выведем все data-qa на странице — помогает понять, что не так
-    #     try:
-    #         qa_values = await page.eval_on_selector_all(
-    #             "[data-qa]", "els => els.map(e => e.getAttribute('data-qa'))"
-    #         )
-    #         uniq = sorted(set(v for v in qa_values if v))
-    #         logger.warning(f"🔍 data-qa на странице ({tag}): {uniq}")
-    #     except Exception as e:
-    #         logger.warning(f"Не удалось собрать data-qa: {e}")
-    #
-    #     # Ключевые фразы из текста — помогает понять сценарий
-    #     try:
-    #         body_text = await page.locator("body").inner_text(timeout=3000)
-    #         # только первые 400 символов + ищем ключевые маркеры
-    #         markers = []
-    #         for kw in ("отклик", "резюме", "тест", "вопрос", "ошибка", "капча",
-    #                    "войти", "авториз", "уже отклик", "заполните", "обязательн"):
-    #             if kw.lower() in body_text.lower():
-    #                 markers.append(kw)
-    #         logger.warning(f"🔍 Ключевые слова на странице: {markers}")
-    #         logger.debug(f"🔍 Первые 400 символов текста: {body_text[:400]!r}")
-    #     except Exception:
-    #         pass
+        screenshot_path = await page_utils.dump_page_debug(page, tag, screenshot=True)
+        if screenshot_path:
+            self._last_debug_screenshot = screenshot_path
 
     # ---------- Детекторы ----------
 

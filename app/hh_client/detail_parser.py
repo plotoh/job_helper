@@ -2,13 +2,11 @@
 import asyncio
 import logging
 import re
-from datetime import datetime
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from playwright.async_api import BrowserContext
 
-from app.config import settings
+from app.hh_client import page_utils
 from app.hh_client.interfaces import IVacancyDetailParser
 
 logger = logging.getLogger(__name__)
@@ -31,31 +29,12 @@ def _parse_experience(exp_text: str) -> Optional[Tuple[int, int]]:
 
 class HHVacancyDetailParser(IVacancyDetailParser):
     async def _handle_dialogs(self, page):
-        try:
-            region_confirm = page.locator('button[data-qa="confirm-phone-region"]')
-            if await region_confirm.count() > 0:
-                await region_confirm.click()
-                await asyncio.sleep(1)
-            cookie_agree = page.locator('button[data-qa="cookies-policy-agree"]')
-            if await cookie_agree.count() > 0:
-                await cookie_agree.click()
-                await asyncio.sleep(1)
-        except Exception:
-            pass
+        await page_utils.handle_dialogs(page)
 
     async def _dump_page_debug(self, page, url: str):
-        debug_dir = Path(settings.LOGS_DIR) / "debug"
-        debug_dir.mkdir(parents=True, exist_ok=True)
         m = re.search(r'/vacancy/(\d+)', url)
         vac_id = m.group(1) if m else "unknown"
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        html_path = debug_dir / f"{ts}_detail_fail_{vac_id}.html"
-        try:
-            html = await page.content()
-            html_path.write_text(html, encoding="utf-8")
-            logger.info(f"🖼️ Debug сохранён: {html_path.name}")
-        except Exception as e:
-            logger.warning(f"Не удалось сохранить debug: {e}")
+        await page_utils.dump_page_debug(page, f"detail_fail_{vac_id}", screenshot=False)
 
     async def parse(self, url: str, context: BrowserContext) -> Dict[str, Any]:
         details = {
