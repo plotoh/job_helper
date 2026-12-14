@@ -1,7 +1,7 @@
 # app/db/repositories/vacancy_repo.py
 import logging
 from datetime import timedelta
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import (
     and_,
@@ -96,7 +96,7 @@ class VacancyRepository(IVacancyRepository):
             return False
         if commit:
             await self.session.commit()
-        logger.info(f"Saved new vacancy {vacancy['id']} - {vacancy['title']}")
+        logger.debug(f"Saved new vacancy {vacancy['id']} - {vacancy['title']}")
         return True
 
     async def mark_responded(
@@ -139,7 +139,7 @@ class VacancyRepository(IVacancyRepository):
             include_junior: bool,
             include_senior: bool,
             skip_test_required_by_others: bool = True,
-    ):
+    ) -> Optional[Vacancy]:
         """
         Выбор вакансии:
           1) freshness DESC (свежие первыми),

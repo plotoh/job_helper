@@ -1,5 +1,5 @@
 # tests/test_account_worker.py
-from datetime import date, time
+from datetime import date, datetime, time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,6 +7,7 @@ import pytest
 from app.hh_client.response_result import ResponseResult
 from app.hh_client.response_status import ResponseStatus
 from app.scheduler.account_worker import AccountWorker
+from app.utils.time_utils import MSK_TZ
 
 
 class _FakeSession:
@@ -347,3 +348,62 @@ async def test_stop_for_auth_review_pauses_account(worker, mocker, fake_session)
     assert args[2] == 'paused'
     assert kwargs == {'pause_until': None}
     assert worker.stop_event.is_set()
+
+
+def test_setup_account_logger_updates_level_on_reuse(mocker, tmp_path):
+    """Повторный вызов (hot-reload) применяет новый LOG_LEVEL."""
+    import logging
+
+    from app.config import settings as app_settings
+    from app.scheduler.account_worker import setup_account_logger
+
+    mocker.patch.object(app_settings, "LOGS_DIR", str(tmp_path))
+    logger = setup_account_logger(999)
+    logger.setLevel(logging.WARNING)
+
+    mocker.patch.object(app_settings, "LOG_LEVEL", "DEBUG")
+    again = setup_account_logger(999)
+
+    assert again is logger
+    assert again.level == logging.DEBUG
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+
+
+async def test_midnight_rollover_keeps_iteration_day(worker, mocker, fake_session):
+    """Дата берётся один раз в начале итерации: полночь не даёт двойной отклик."""
+    worker.work_start = time(0, 0)
+    worker.work_end = time(23, 59)
+    start = datetime(2027, 1, 1, 23, 59, 58, tzinfo=MSK_TZ)
+    after_midnight = datetime(2027, 1, 2, 0, 0, 5, tzinfo=MSK_TZ)
+    mocker.patch(
+        "app.scheduler.account_worker.msk_now",
+        side_effect=[start, after_midnight],
+    )
+
+    state = mocker.Mock(
+        daily_limit=10,
+        done_count=0,
+        status='active',
+        pauses=[],
+        manual_override=False,
+        pause_until=None,
+    )
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = state
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    mocker.patch.object(worker, "_interruptible_sleep", AsyncMock())
+    mocker.patch(
+        "app.scheduler.account_worker.get_setting",
+        AsyncMock(return_value='true'),
+    )
+    do_response = mocker.patch.object(worker, "_do_response", AsyncMock())
+
+    await worker._run_iteration()
+
+    assert state_repo.get_for_today.await_args.args[1] == date(2027, 1, 1)
+    assert do_response.await_args.args == (10, date(2027, 1, 1))

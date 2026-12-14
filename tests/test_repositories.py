@@ -5,8 +5,9 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import Account, Vacancy
+from app.db.models import Account, ParsingProgress, Vacancy
 from app.db.repositories.account_state_repo import AccountStateRepository
+from app.db.repositories.parsing_progress_repo import ParsingProgressRepository
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 
@@ -52,6 +53,66 @@ async def test_increment_done_without_state_returns_none(
     """Отклик завершился до создания дневного стейта — не роняем транзакцию."""
     repo = AccountStateRepository(session)
     assert await repo.increment_done(test_account.id, date.today()) is None
+
+
+async def test_update_last_page_upserts_missing_row(session: AsyncSession):
+    """Прогресс появляется даже без предварительного get_or_create."""
+    repo = ParsingProgressRepository(session)
+    url = "https://hh.ru/search/vacancy?text=Python"
+    await repo.update_last_page(url, 3)
+
+    progress = await repo.get_or_create(url)
+    assert progress.last_page == 3
+
+    await repo.update_last_page(url, 5)
+    session.expire_all()
+    rows = (
+        await session.execute(
+            ParsingProgress.__table__.select().where(
+                ParsingProgress.search_url == url
+            )
+        )
+    ).all()
+    assert len(rows) == 1
+    assert rows[0].last_page == 5
+
+
+async def test_mark_as_reported_empty_list_is_noop(
+    session: AsyncSession, test_account, test_vacancy
+):
+    repo = ResponseErrorRepository(session)
+    error = await repo.add(
+        test_account.id, test_vacancy.hh_id, "e", "auth_unknown"
+    )
+
+    await repo.mark_as_reported([])
+    await session.refresh(error)
+    assert error.reported is False
+
+    await repo.mark_as_reported([error.id])
+    await session.refresh(error)
+    assert error.reported is True
+
+
+async def test_errors_since_counts_null_error_type(
+    session: AsyncSession, test_account, test_vacancy
+):
+    """NULL error_type — тоже ошибка (не только явные типы)."""
+    from app.db.stats import errors_since
+
+    repo = ResponseErrorRepository(session)
+    await repo.add(test_account.id, test_vacancy.hh_id, "no type", None)
+    await repo.add(
+        test_account.id, test_vacancy.hh_id, "unknown", "outcome_unknown"
+    )
+    await repo.add(
+        test_account.id, test_vacancy.hh_id, "auth", "auth_unknown"
+    )
+
+    since = datetime(2020, 1, 1)
+    assert await errors_since(session, since) == 2
+    assert await errors_since(session, since, error_type="outcome_unknown") == 1
+    assert await errors_since(session, since, error_type="auth_unknown") == 1
 
 
 async def test_mark_completed(session: AsyncSession, test_account):

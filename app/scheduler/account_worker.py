@@ -43,11 +43,12 @@ logger = logging.getLogger(__name__)
 def setup_account_logger(account_id: int) -> logging.Logger:
     """Отдельный logger с файлом logs/accounts/{id}.log + propagate в root."""
     acc_logger = logging.getLogger(f"account.{account_id}")
-    if acc_logger.handlers:
-        return acc_logger
-
+    # Уровень и propagate ставим до early-return: повторный вызов после
+    # hot-reload должен применять актуальный LOG_LEVEL.
     acc_logger.setLevel(getattr(logging, settings.LOG_LEVEL, logging.INFO))
     acc_logger.propagate = True
+    if acc_logger.handlers:
+        return acc_logger
 
     log_dir = Path(settings.LOGS_DIR) / "accounts"
     log_dir.mkdir(parents=True, exist_ok=True)

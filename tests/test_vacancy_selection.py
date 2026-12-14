@@ -6,9 +6,10 @@
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import text
 
 from app.db.models import Account, AccountVacancy, Vacancy
-from app.db.repositories.vacancy_repo import VacancyRepository
+from app.db.repositories.vacancy_repo import _FRESHNESS_SQL, VacancyRepository
 from app.utils.time_utils import utc_now_naive
 
 pytestmark = pytest.mark.pg
@@ -72,3 +73,28 @@ async def test_terminal_status_blocks_forever(session):
     )
 
     assert result is None
+
+
+async def test_freshness_boundaries(session):
+    """Возраст вакансии → шкала свежести (границы с запасом в минуту)."""
+    now = utc_now_naive()
+    cases = [
+        ("future", now + timedelta(hours=1), 100),
+        ("within-day", now - timedelta(hours=24) + timedelta(minutes=1), 100),
+        ("within-week", now - timedelta(days=7) + timedelta(minutes=1), 19),
+        ("older-than-week", now - timedelta(days=7, hours=1), 0),
+    ]
+    for hh_id, created_at, _ in cases:
+        session.add(Vacancy(
+            hh_id=hh_id, title="t", url="u", created_at=created_at
+        ))
+    await session.commit()
+
+    for hh_id, _, expected in cases:
+        value = (
+            await session.execute(
+                text(f"SELECT {_FRESHNESS_SQL} FROM vacancies WHERE hh_id = :id"),
+                {"id": hh_id},
+            )
+        ).scalar_one()
+        assert value == expected, f"{hh_id}: freshness={value}, ожидали {expected}"

@@ -125,7 +125,7 @@ class ParsingScheduler:
                     vacancy_data['score'] = self.scorer.compute(vacancy_data)
                     # Устанавливаем уровень (из категории)
                     vacancy_data['level'] = vac['category']
-                    logger.info(
+                    logger.debug(
                         f"Vacancy {vac['id']} (\"{vac['title']}\") "
                         f"score: {vacancy_data['score']}, level: {vacancy_data['level']}"
                     )
