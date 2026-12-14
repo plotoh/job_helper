@@ -1,0 +1,110 @@
+# tests/test_check_alerts.py
+"""Пороги алертов check_alerts._collect на in-memory БД с замороженным МСК-временем."""
+from datetime import date, datetime, timedelta
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.db.models import Account, AccountVacancy, Base, ParsingLog, ResponseError
+from app.utils.time_utils import MSK_TZ, msk_day_start_utc_naive, utc_now_naive
+
+FIXED_MSK_NOW = datetime(2026, 12, 14, 13, 0, tzinfo=MSK_TZ)  # 13:00 МСК, после порога 12:00
+
+
+@pytest.fixture
+async def alerts_factory(mocker):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    class _Ctx:
+        async def __aenter__(self):
+            self.session = factory()
+            return self.session
+
+        async def __aexit__(self, *exc):
+            await self.session.close()
+            return False
+
+    mocker.patch("scripts.check_alerts.AsyncSessionLocal", lambda: _Ctx())
+    mocker.patch("scripts.check_alerts.msk_now", lambda: FIXED_MSK_NOW)
+    yield factory
+    await engine.dispose()
+
+
+def _codes(alerts):
+    return {a["code"] for a in alerts}
+
+
+async def test_stale_parsing_and_zero_responses(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    old = utc_now_naive() - timedelta(days=7)
+    async with alerts_factory() as session:
+        session.add(ParsingLog(window_index=0, started_at=old, finished_at=old, status="success"))
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert _codes(alerts) == {"parsing_stale", "zero_responses"}
+    assert metrics["responses_today_success"] == 0
+
+
+async def test_healthy(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+    async with alerts_factory() as session:
+        session.add_all(
+            [
+                Account(id=1, tg_username="tester", resume_id="r"),
+                ParsingLog(
+                    window_index=0, started_at=now - timedelta(hours=1),
+                    finished_at=now - timedelta(hours=1), status="success",
+                ),
+                AccountVacancy(
+                    account_id=1, hh_id="v1", responded=True,
+                    response_status="success", response_date=day_start + timedelta(hours=2),
+                ),
+            ]
+        )
+        await session.commit()
+
+    alerts, _ = await _collect()
+    assert alerts == []
+
+
+async def test_auth_streak(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    async with alerts_factory() as session:
+        session.add(Account(id=1, tg_username="tester", resume_id="r"))
+        session.add(
+            ParsingLog(
+                window_index=0, started_at=now - timedelta(hours=1),
+                finished_at=now - timedelta(hours=1), status="success",
+            )
+        )
+        # Успешный отклик сегодня убирает zero_responses из картины
+        day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+        session.add(
+            AccountVacancy(
+                account_id=1, hh_id="v1", responded=True,
+                response_status="success", response_date=day_start + timedelta(hours=2),
+            )
+        )
+        for i in range(3):
+            session.add(
+                ResponseError(
+                    account_id=1, vacancy_id="v1",
+                    error_text="auth", error_type="auth",
+                    created_at=now - timedelta(minutes=i + 1),
+                )
+            )
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert _codes(alerts) == {"auth_required_streak"}
+    assert metrics["recent_error_types"] == ["auth", "auth", "auth"]

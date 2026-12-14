@@ -1,0 +1,203 @@
+# tests/test_web.py
+"""Характеризационные тесты HTTP-слоя (web.main) на in-memory SQLite.
+
+Сессии веба патчатся на фабрику от отдельного engine со StaticPool:
+TestClient работает в своём потоке, обычный :memory: там теряет данные.
+"""
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from app.db.models import (
+    Account,
+    AccountDailyState,
+    AccountVacancy,
+    Base,
+    ResponseError,
+    Vacancy,
+)
+from app.utils.time_utils import msk_today, utc_now_naive
+
+
+@pytest.fixture
+async def web_factory(mocker):
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    class _Ctx:
+        async def __aenter__(self):
+            self.session = factory()
+            return self.session
+
+        async def __aexit__(self, *exc):
+            await self.session.close()
+            return False
+
+    mocker.patch("app.web.main.AsyncSessionLocal", lambda: _Ctx())
+    yield factory
+    await engine.dispose()
+
+
+@pytest.fixture
+def client(web_factory):
+    from app.web.main import app
+
+    return TestClient(app)
+
+
+async def _seed_account(factory, account_id=1):
+    async with factory() as session:
+        session.add(Account(id=account_id, tg_username="tester", resume_id="res1"))
+        await session.commit()
+
+
+def test_healthz(client):
+    resp = client.get("/healthz")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_index_page(client):
+    resp = client.get("/")
+    assert resp.status_code == 200
+
+
+async def test_create_and_list_account_hides_password(client, web_factory):
+    resp = client.post(
+        "/api/accounts",
+        json={
+            "id": 99,
+            "tg_username": "newbie",
+            "resume_id": "res99",
+            "proxy_password": "secret",
+        },
+    )
+    assert resp.status_code == 200
+
+    items = client.get("/api/accounts").json()
+    assert len(items) == 1
+    assert items[0]["tg_username"] == "newbie"
+    assert "proxy_password" not in items[0]
+
+
+async def test_pause_and_resume(client, web_factory):
+    await _seed_account(web_factory)
+    async with web_factory() as session:
+        session.add(
+            AccountDailyState(
+                account_id=1,
+                date=msk_today(),
+                daily_limit=100,
+                done_count=0,
+                pauses=[],
+                status="active",
+            )
+        )
+        await session.commit()
+
+    resp = client.post("/api/accounts/1/pause", json={"duration_minutes": 30})
+    assert resp.status_code == 200
+    assert resp.json()["pause_until"].endswith("+03:00")
+
+    resp = client.post("/api/accounts/1/resume")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "mode": "schedule"}
+
+
+async def test_pause_without_state_is_404(client, web_factory):
+    await _seed_account(web_factory)
+    resp = client.post("/api/accounts/1/pause", json={"duration_minutes": 30})
+    assert resp.status_code == 404
+
+
+async def test_stats_and_metrics(client, web_factory):
+    await _seed_account(web_factory)
+    now = utc_now_naive()
+    async with web_factory() as session:
+        session.add(
+            AccountDailyState(
+                account_id=1,
+                date=msk_today(),
+                daily_limit=100,
+                done_count=5,
+                pauses=[],
+                status="active",
+            )
+        )
+        session.add_all(
+            [
+                Vacancy(hh_id="v1", title="Python", url="u1", is_actual=True, created_at=now),
+                Vacancy(hh_id="v2", title="Java", url="u2", is_actual=True, created_at=now),
+                AccountVacancy(
+                    account_id=1, hh_id="v1", responded=True,
+                    response_status="success", response_date=now,
+                ),
+                AccountVacancy(
+                    account_id=1, hh_id="v2", responded=True,
+                    response_status="outcome_unknown", response_date=now,
+                ),
+                ResponseError(
+                    account_id=1, vacancy_id="v1",
+                    error_text="unknown", error_type="outcome_unknown", created_at=now,
+                ),
+                ResponseError(
+                    account_id=1, vacancy_id="v1",
+                    error_text="auth", error_type="auth", created_at=now,
+                ),
+            ]
+        )
+        await session.commit()
+
+    stats = client.get("/api/stats").json()
+    assert stats["responses_today"] == 1
+    assert stats["unknown_today"] == 1
+    # outcome_unknown НЕ входит в ошибки: только auth
+    assert stats["errors_today"] == 1
+    acc = stats["accounts"][0]
+    assert acc["done"] == 5
+    assert acc["unknown_today"] == 1
+    assert acc["errors_today"] == 1
+
+    metrics = client.get("/metrics").text
+    assert "hhparser_accounts_total 1" in metrics
+    assert 'hhparser_responses_today{outcome="success"} 1' in metrics
+    assert 'hhparser_responses_today{outcome="unknown"} 1' in metrics
+    assert "hhparser_auth_errors_last_hour 1" in metrics
+    assert "hhparser_last_parsing_age_seconds -1" in metrics  # parsing_log пуст
+
+
+async def test_vacancies_api_dates_in_msk(client, web_factory):
+    async with web_factory() as session:
+        session.add(
+            Vacancy(
+                hh_id="v1", title="Python Dev", url="u1",
+                is_actual=True, created_at=utc_now_naive(),
+            )
+        )
+        await session.commit()
+
+    resp = client.get("/api/vacancies?status=actual")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["total"] == 1
+    assert payload["items"][0]["created_at"].endswith("+03:00")
+
+
+async def test_search_filters_crud(client, web_factory):
+    resp = client.post(
+        "/api/search-filters",
+        json={"name": "py", "url": "https://hh.ru/search/vacancy?text=Python", "is_active": True},
+    )
+    assert resp.status_code == 200
+
+    items = client.get("/api/search-filters").json()
+    assert len(items) == 1
+    assert items[0]["name"] == "py"
+    assert items[0]["is_active"] is True
