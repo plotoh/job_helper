@@ -30,9 +30,8 @@ services:
     env_file: .env
     environment:
       DB_HOST: postgres
-      DB_PORT: 5432
+      DB_PORT: "5432"
       LOGS_DIR: /app/logs
-      LOG_LEVEL: INFO
 
   worker:
     build:
@@ -54,37 +53,20 @@ services:
       start_period: 180s
     env_file: .env
     environment:
-      RESPONSES_ENABLED: "true"
+      # Только инфраструктурные пути/адреса контейнера.
+      # Расписание, лимиты, прокси, логи и аккаунт — в .env/config.py.
       TZ: Europe/Moscow
       DB_HOST: postgres
-      DB_PORT: 5432
-      TG_USERNAME: ${TG_USERNAME}
-      HH_SEARCH_URL: ${HH_SEARCH_URL}
-      VACANCY_TTL_DAYS: ${VACANCY_TTL_DAYS}
-      MAX_PAGES: 2
-      MAX_CONCURRENT: 5
+      DB_PORT: "5432"
       COOKIES_DIR: /app/cookies
-      PARSING_COOKIES_FILE: /app/cookies/parsing.txt
-      MESSAGE_TEMPLATE_FILE: /app/message_template.txt
-      PLAYWRIGHT_HEADLESS: "true"
-      WORK_START_HOUR: 9
-      WORK_START_MINUTE: 13
-      WORK_END_HOUR: 18
-      WORK_END_MINUTE: 41
-      PAUSE_COUNT: 3
-      PAUSE_MIN_MINUTES: 30
-      PAUSE_MAX_MINUTES: 60
-      DAILY_LIMIT_MIN: 97
-      DAILY_LIMIT_MAX: 156
-      LOG_LEVEL: INFO
       LOGS_DIR: /app/logs
       HEARTBEAT_FILE: /app/logs/heartbeat
       RESPONSES_ARCHIVE_DIR: /archive/responses
     volumes:
+      # Каталог (не отдельный файл): замена cookies на хосте сразу видна в volume.
       - ./cookies:/app/cookies
       - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs
       - ${RESPONSES_ARCHIVE_HOST_DIR:-../job_helper_responses_logs}:/archive/responses
-#      - ./message_template.txt:/app/message_template.txt
 
   web:
     build:
@@ -107,12 +89,14 @@ services:
       start_period: 30s
     env_file: .env
     environment:
-      DB_HOST: postgres
-      DB_PORT: 5432
       TZ: Europe/Moscow
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      COOKIES_DIR: /app/cookies
       LOGS_DIR: /app/logs
-      LOG_LEVEL: INFO
     volumes:
+      # Web показывает наличие файлов cookies в UI (cookies_exists).
+      - ./cookies:/app/cookies
       - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs  # общий каталог логов с worker
 
   # Эксплуатационные скрипты внутри worker-образа (scripts/check_alerts.py,
@@ -135,9 +119,8 @@ services:
     env_file: .env
     environment:
       DB_HOST: postgres
-      DB_PORT: 5432
+      DB_PORT: "5432"
       LOGS_DIR: /app/logs
-      LOG_LEVEL: INFO
     volumes:
       - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs
 

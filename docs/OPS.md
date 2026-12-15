@@ -107,7 +107,7 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 
 | Симптом | Что проверить |
 |---|---|
-| `hhparser_last_parsing_age_seconds` растёт | `logs/worker.log`, cookies парсинга, `parsing_log.status` |
-| `auth_required` подряд | обновить `cookies/parsing.txt`, перезапустить worker |
+| `hhparser_last_parsing_age_seconds` растёт | `logs/worker.log`, cookies основного аккаунта (`cookies/<username>.txt`), `parsing_log.status` |
+| `auth_required` подряд | обновить файл cookies основного/проблемного аккаунта (worker подхватит его автоматически), проверить логин на hh.ru |
 | `outcome_unknown` много | открыть `logs/responses/responses_YYYY-MM-DD.txt`, проверить отклики вручную на hh.ru |
 | Логи не чистятся | `LOG_LEVEL`/`LOGS_DIR` в контейнере, права на volume `LOGS_HOST_DIR` |

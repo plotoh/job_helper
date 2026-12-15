@@ -15,6 +15,10 @@ from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import AccountStateRepository
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
+from app.hh_client.cookie_loader import (
+    cookie_file_digest,
+    load_cookies_full,
+)
 from app.hh_client.hh_response import HHResponseService
 from app.hh_client.message_generator import generate_message
 from app.hh_client.response_status import (
@@ -67,12 +71,17 @@ def setup_account_logger(account_id: int) -> logging.Logger:
 
 class AccountWorker:
     def __init__(self, account: Account, browser_context, template: str,
-                 browser_manager=None):
+                 browser_manager=None, cookie_file: Optional[Path | str] = None):
         self.account = account
         self.account_id = account.id
         self.resume_id = account.resume_id
         self.context = browser_context
         self.browser_manager = browser_manager
+        self.cookie_file = (
+            Path(cookie_file)
+            if cookie_file
+            else Path(settings.COOKIES_DIR) / f"{account.tg_username}.txt"
+        )
         self.template = template
         self.response_service = HHResponseService()
         self.stop_event = asyncio.Event()
@@ -81,6 +90,8 @@ class AccountWorker:
         self._iterations = 0
         self._apply_settings(account)
         self.auth_failures = 0
+        self.auth_paused = False
+        self._auth_pause_cookie_digest: Optional[str] = None
 
     def _apply_settings(self, account: Account):
         cfg = effective_settings(account, settings)
@@ -161,10 +172,9 @@ class AccountWorker:
             return False
 
         try:
-            cookies_file = Path(settings.COOKIES_DIR) / f"{self.account.tg_username}.txt"
             proxy = build_proxy_dict(self.account)
             self.context = await self.browser_manager.create_context(
-                cookies_source=str(cookies_file),
+                cookies_source=str(self.cookie_file),
                 proxy=proxy,
             )
             self.log.info("♻️ Browser context пересоздан")
@@ -195,6 +205,10 @@ class AccountWorker:
         self.log.info("worker stopped")
 
     async def _run_iteration(self):
+        if self.auth_paused:
+            await self._handle_auth_pause()
+            return
+
         self._iterations += 1
 
         # Hot-reload настроек из БД
@@ -443,17 +457,70 @@ class AccountWorker:
         await self._log_response(v_id, v_title, v_url, retry_status, details)
 
     async def _stop_for_auth_review(self) -> None:
-        """Серия неопределённых авторизаций: остановить аккаунт до проверки cookies."""
+        """Серия неопределённых авторизаций: остановить отклики до проверки cookies.
+
+        Задача воркера при этом остаётся живой: замена файла cookies в volume
+        или ручное «Обычный режим» в UI автоматически возобновляют аккаунт.
+        """
         today = msk_now().date()
         async with AsyncSessionLocal() as s:
             await AccountStateRepository(s).update_status(
                 self.account_id, today, 'paused', pause_until=None
             )
+        self.auth_paused = True
+        self._auth_pause_cookie_digest = cookie_file_digest(self.cookie_file)
         self.log.critical(
-            "🛑 Авторизация не определяется 3 раза подряд — воркер аккаунта "
-            "остановлен. Проверьте cookies и перезапустите worker."
+            "🛑 Авторизация не определяется 3 раза подряд — отклики аккаунта "
+            "остановлены. Обновите %s (подхватится автоматически) "
+            "или нажмите «Обычный режим» в UI.", self.cookie_file
         )
-        self.stop_event.set()
+
+    async def _handle_auth_pause(self) -> None:
+        """Ждём обновления cookies или ручного возобновления из UI."""
+        digest = cookie_file_digest(self.cookie_file)
+        if (
+            digest is not None
+            and digest != self._auth_pause_cookie_digest
+        ):
+            try:
+                cookies = load_cookies_full(str(self.cookie_file))
+                if self.browser_manager is not None:
+                    await self.browser_manager.reload_cookies(self.context, cookies)
+            except Exception as e:
+                self.log.error(
+                    f"Не удалось применить обновлённые cookies {self.cookie_file}: {e}"
+                )
+                await self._interruptible_sleep(
+                    max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
+                    watch_pause=False,
+                )
+                return
+            async with AsyncSessionLocal() as s:
+                await AccountStateRepository(s).update_status(
+                    self.account_id, msk_now().date(), 'active', pause_until=None
+                )
+            self.auth_paused = False
+            self._auth_pause_cookie_digest = None
+            self.auth_failures = 0
+            self.log.info("♻️ Cookies обновлены — аккаунт автоматически возобновлён")
+            return
+
+        today = msk_now().date()
+        async with AsyncSessionLocal() as s:
+            state = await AccountStateRepository(s).get_for_today(
+                self.account_id, today
+            )
+        if state is not None and state.status != 'paused':
+            self.auth_paused = False
+            self._auth_pause_cookie_digest = None
+            self.auth_failures = 0
+            self.log.info("▶️ Аккаунт возобновлён вручную")
+            return
+
+        await self._interruptible_sleep(
+            max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
+            watch_pause=False,
+        )
 
     async def _do_response(self, daily_limit: int, today):
         """

@@ -347,7 +347,67 @@ async def test_stop_for_auth_review_pauses_account(worker, mocker, fake_session)
     args, kwargs = state_repo.update_status.await_args
     assert args[2] == 'paused'
     assert kwargs == {'pause_until': None}
-    assert worker.stop_event.is_set()
+    assert worker.auth_paused is True
+    # Задача остаётся живой, чтобы подхватить новый файл cookies без рестарта.
+    assert not worker.stop_event.is_set()
+
+
+async def test_auth_pause_resumes_after_cookie_update(
+    worker, mocker, fake_session, tmp_path
+):
+    cookie_file = tmp_path / "user.txt"
+    cookie_file.write_text("old", encoding="utf-8")
+    worker.cookie_file = cookie_file
+    worker.auth_paused = True
+    worker.auth_failures = 3
+    worker._auth_pause_cookie_digest = "old-digest"
+    worker.browser_manager = mocker.AsyncMock()
+    cookies = [{"name": "hhul", "value": "new"}]
+    load = mocker.patch(
+        "app.scheduler.account_worker.load_cookies_full",
+        return_value=cookies,
+    )
+    state_repo = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    cookie_file.write_text("new", encoding="utf-8")
+
+    await worker._handle_auth_pause()
+
+    load.assert_called_once_with(str(cookie_file))
+    worker.browser_manager.reload_cookies.assert_awaited_once_with(
+        worker.context, cookies
+    )
+    state_repo.update_status.assert_awaited_once()
+    assert state_repo.update_status.await_args.args[2] == 'active'
+    assert worker.auth_paused is False
+    assert worker.auth_failures == 0
+
+
+async def test_auth_pause_resumes_on_manual_ui_resume(
+    worker, mocker, fake_session, tmp_path
+):
+    cookie_file = tmp_path / "user.txt"
+    cookie_file.write_text("same", encoding="utf-8")
+    worker.cookie_file = cookie_file
+    worker.auth_paused = True
+    worker.auth_failures = 3
+    from app.hh_client.cookie_loader import cookie_file_digest
+
+    worker._auth_pause_cookie_digest = cookie_file_digest(cookie_file)
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = mocker.Mock(status='active')
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+
+    await worker._handle_auth_pause()
+
+    assert worker.auth_paused is False
+    assert worker.auth_failures == 0
 
 
 def test_setup_account_logger_updates_level_on_reuse(mocker, tmp_path):

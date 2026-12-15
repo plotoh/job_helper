@@ -41,7 +41,12 @@
                 <div>
                     <label>Telegram username</label>
                     <input type="text" name="tg_username" value="{{ account.tg_username if account else '' }}" required>
-                    <div class="hint">Имя файла cookies: <code>cookies/{tg_username}.txt</code></div>
+                    <div class="hint">
+                Имя файла cookies: <code>cookies/{tg_username}.txt</code> (без <code>@</code>).
+                Основной аккаунт (<code>PRIMARY_ACCOUNT_USERNAME</code> / <code>TG_USERNAME</code> в <code>.env</code>)
+                использует свой файл и для парсинга, и для откликов. Дополнительные включённые аккаунты
+                берут свои файлы <b>только для откликов</b>.
+            </div>
                 </div>
             </div>
             <label>Resume ID (hh.ru)</label>
@@ -160,8 +165,9 @@
     {% if not is_new %}
     <div class="message warn" style="margin-top: 20px;">
         ⚠️ Файл cookies: <code>cookies/{{ account.tg_username }}.txt</code> —
-        {% if cookies_exists %}✅ загружен{% else %}❌ НЕ найден{% endif %}.
-        Загрузить можно вручную: экспортируйте cookies из браузера в Netscape-формате.
+        {% if cookies_exists %}✅ найден{% else %}❌ НЕ найден{% endif %}.
+        Экспортируйте cookies из браузера в Netscape-формате; замена файла подхватывается
+        worker автоматически, без перезапуска.
     </div>
     {% endif %}
 </div>

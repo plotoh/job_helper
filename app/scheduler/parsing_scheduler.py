@@ -42,8 +42,9 @@ PARSING_WINDOWS = [
 
 
 class ParsingScheduler:
-    def __init__(self, browser_context: BrowserContext):
+    def __init__(self, browser_context: BrowserContext, cookie_file: Path | str | None = None):
         self.context = browser_context
+        self.cookie_file = Path(cookie_file) if cookie_file else None
         self.list_parser = HHVacancyListParser()
         self.detail_parser = HHVacancyDetailParser()
         self.filter_service = VacancyFilter()

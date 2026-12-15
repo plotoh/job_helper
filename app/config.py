@@ -26,17 +26,24 @@ class Settings(BaseSettings):
 
     # Параметры парсинга
     HH_SEARCH_URL: str = "https://hh.ru/search/vacancy?text=Python+Developer&area=1"
-    MAX_PAGES: int = 2  # not actual
     MAX_CONCURRENT: int = 5
     PAGES_PER_WINDOW: int = 3
 
     # Cookies и шаблон
-    HH_COOKIES_FILE: str = "../cookies/cookies.txt"
     MESSAGE_TEMPLATE_FILE: str = "app/message_template.txt"
     RESUME_ID: str = ""
-    TG_USERNAME: str = 'test_tg_username'
-    PARSING_COOKIES_FILE: str = "cookies/parsing.txt"
+    TG_USERNAME: str = ""
+    # Основной аккаунт: cookies/<username>.txt — один файл и для парсинга,
+    # и для откликов. Если PRIMARY_ACCOUNT_USERNAME пуст, берётся TG_USERNAME
+    # без @, иначе первый включённый аккаунт из БД.
+    PRIMARY_ACCOUNT_USERNAME: Optional[str] = None
+    # Явный путь к файлу cookies парсинга (переопределяет выбор основного аккаунта).
+    PARSING_COOKIES_FILE: str = ""
     COOKIES_DIR: str = "cookies"
+    # Как часто проверять изменение файлов cookies (секунды).
+    COOKIE_RELOAD_INTERVAL_SECONDS: int = 15
+    # За сколько дней до истечения ключевых cookies (hhul/hhtoken) писать warning.
+    COOKIE_EXPIRY_WARN_DAYS: int = 14
     # Одинаковый hhul в cookies разных аккаунтов: warn — только лог,
     # fail — остановить старт (аккаунты будут мешать друг другу).
     COOKIES_DUPLICATE_POLICY: Literal["warn", "fail"] = "warn"
@@ -47,14 +54,14 @@ class Settings(BaseSettings):
     # Параметры рабочего дня и пауз
     WORK_START_HOUR: int = 9
     WORK_START_MINUTE: int = 13
-    WORK_END_HOUR: int = 17
+    WORK_END_HOUR: int = 18
     WORK_END_MINUTE: int = 41
     PAUSE_COUNT: int = 3
     PAUSE_MIN_MINUTES: int = 30
     PAUSE_MAX_MINUTES: int = 60
     MIN_GAP_MINUTES: int = 10
-    DAILY_LIMIT_MIN: int = 53
-    DAILY_LIMIT_MAX: int = 97
+    DAILY_LIMIT_MIN: int = 97
+    DAILY_LIMIT_MAX: int = 156
 
     # Не тратить отклики на вакансии, где другой аккаунт уже получил test_required
     SKIP_TEST_REQUIRED_BY_OTHERS: bool = True
@@ -65,8 +72,8 @@ class Settings(BaseSettings):
     PROXY_USERNAME: Optional[str] = None
     PROXY_PASSWORD: Optional[str] = None
 
-    DAILY_PARSING_LIMIT: int = 100
-    VACANCY_TTL_DAYS: int = 7
+    DAILY_PARSING_LIMIT: int = 200
+    VACANCY_TTL_DAYS: int = 45
     MAX_USES_PER_VACANCY: int = 2
     ERROR_REPORT_HOUR: int = 19
     ERROR_REPORT_MINUTE: int = 0

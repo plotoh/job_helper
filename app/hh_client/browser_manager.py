@@ -92,6 +92,12 @@ class BrowserManager:
         self.contexts.append(context)
         return context
 
+    async def reload_cookies(self, context: BrowserContext, cookies: List[dict]) -> None:
+        """Заменить cookies в уже открытом контексте (hot-reload файла)."""
+        await context.clear_cookies()
+        if cookies:
+            await context.add_cookies(cookies)
+
     async def close_context(self, context: BrowserContext):
         if context in self.contexts:
             await context.close()
