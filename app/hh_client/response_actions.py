@@ -8,8 +8,12 @@ from typing import TYPE_CHECKING
 from app.config import settings
 from app.hh_client import page_utils
 from app.hh_client.response_errors import status_from_error_code
-from app.hh_client.response_states import POLL_INTERVAL_SECONDS
 from app.hh_client.response_status import ResponseStatus
+from app.hh_client.response_timing import (
+    ATTACH_OUTCOME_WAIT_SECONDS,
+    POLL_INTERVAL_SECONDS,
+    SUBMIT_OUTCOME_WAIT_SECONDS,
+)
 from app.hh_client.selectors.common import OVERLAY_HIDE_SELECTORS
 from app.hh_client.selectors.response import (
     OTHER_COUNTRY_CANCEL_SELECTORS,
@@ -25,11 +29,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-SUBMIT_OUTCOME_WAIT_SECONDS = 15.0
-ATTACH_OUTCOME_WAIT_SECONDS = 10.0
 
-
-async def close_overlays(service: HHResponseService, page) -> None:
+async def close_overlays(page) -> None:
     """Скрывает плавающие оверлеи (виджет чата и т.п.), мешающие кликам."""
     for sel in OVERLAY_HIDE_SELECTORS:
         try:

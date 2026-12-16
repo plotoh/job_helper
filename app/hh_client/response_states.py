@@ -37,58 +37,51 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-AUTH_WAIT_SECONDS = 5.0
-PRE_RESPONSE_WAIT_SECONDS = 8.0
-POST_CLICK_WAIT_SECONDS = 12.0
-POLL_INTERVAL_SECONDS = 0.3
+
+async def _first_present_dom_selector(page, selectors) -> str | None:
+    for sel in selectors:
+        try:
+            if await page.locator(sel).count() > 0:
+                return sel
+        except Exception:
+            continue
+    return None
 
 
 async def probe_auth_state(page) -> bool | None:
     """Однократная проверка авторизации по видимым/присутствующим маркерам."""
     # Явные видимые маркеры гостя
-    for sel in GUEST_MARKERS:
-        try:
-            loc = await page_utils.first_visible(page.locator(sel))
-        except Exception:
-            loc = None
-        if loc is not None:
-            logger.debug(f"🔍 Признак гостя: {sel}")
-            return False
+    sel, loc = await page_utils.first_visible_match(page, GUEST_MARKERS)
+    if loc is not None:
+        logger.debug(f"🔍 Признак гостя: {sel}")
+        return False
 
     # Явные видимые маркеры авторизованного
-    for sel in LOGGED_IN_MARKERS:
-        try:
-            loc = await page_utils.first_visible(page.locator(sel))
-        except Exception:
-            loc = None
-        if loc is not None:
-            logger.debug(f"🔍 Признак авторизации: {sel}")
-            return True
+    sel, loc = await page_utils.first_visible_match(page, LOGGED_IN_MARKERS)
+    if loc is not None:
+        logger.debug(f"🔍 Признак авторизации: {sel}")
+        return True
 
     # Некоторые маркеры профиля лежат в закрытом меню — проверяем DOM.
-    for sel in LOGGED_IN_DOM_FALLBACK_MARKERS:
-        try:
-            if await page.locator(sel).count() > 0:
-                logger.debug(f"🔍 Признак авторизации (DOM): {sel}")
-                return True
-        except Exception:
-            continue
+    dom_sel = await _first_present_dom_selector(
+        page, LOGGED_IN_DOM_FALLBACK_MARKERS
+    )
+    if dom_sel is not None:
+        logger.debug(f"🔍 Признак авторизации (DOM): {dom_sel}")
+        return True
 
     # Гостевая форма в DOM (даже если анимация ещё не показала её видимой).
-    for sel in GUEST_FORM_FALLBACK_MARKERS:
-        try:
-            if await page.locator(sel).count() > 0:
-                logger.debug(f"🔍 Признак гостя (DOM): {sel}")
-                return False
-        except Exception:
-            continue
+    guest_sel = await _first_present_dom_selector(
+        page, GUEST_FORM_FALLBACK_MARKERS
+    )
+    if guest_sel is not None:
+        logger.debug(f"🔍 Признак гостя (DOM): {guest_sel}")
+        return False
 
     return None
 
 
-async def is_logged_in(
-    service: HHResponseService, page, timeout: float = 0.0
-) -> bool | None:
+async def is_logged_in(page, timeout: float = 0.0) -> bool | None:
     """
     Проверяет, залогинен ли пользователь.
 
@@ -97,12 +90,12 @@ async def is_logged_in(
     None  — вёрстка не дала однозначного ответа.
     """
     if timeout <= 0:
-        return await service._probe_auth_state(page)
+        return await probe_auth_state(page)
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while True:
-        state = await service._probe_auth_state(page)
+        state = await probe_auth_state(page)
         if state is not None:
             return state
         if loop.time() >= deadline:
@@ -130,18 +123,16 @@ async def find_attach_button(page):
     return loc
 
 
-async def is_already_responded(service: HHResponseService, page) -> bool:
-    for sel in ALREADY_RESPONDED_SELECTORS:
-        try:
-            loc = await page_utils.first_visible(page.locator(sel))
-        except Exception:
-            loc = None
-        if loc is not None:
-            return True
-    if await service._find_attach_button(page) is not None:
+async def is_already_responded(page) -> bool:
+    _, loc = await page_utils.first_visible_match(
+        page, ALREADY_RESPONDED_SELECTORS
+    )
+    if loc is not None:
+        return True
+    if await find_attach_button(page) is not None:
         return True
     for pattern in ALREADY_RESPONDED_TEXT_PATTERNS:
-        if await service._has_visible_text_pattern(page, pattern):
+        if await has_visible_text_pattern(page, pattern):
             return True
     return False
 
@@ -165,19 +156,15 @@ async def has_error_notification(page) -> bool:
     return loc is not None
 
 
-async def is_test_modal(service: HHResponseService, page) -> bool:
-    code = await service._get_error_code(page)
+async def is_test_modal(page) -> bool:
+    code = await get_error_code(page)
     if code and code.strip().lower() in TEST_ERROR_CODES:
         logger.debug(f"🧪 Тест-код ошибки: {code}")
         return True
-    for sel in TEST_INDICATORS:
-        try:
-            loc = await page_utils.first_visible(page.locator(sel))
-        except Exception:
-            loc = None
-        if loc is not None:
-            logger.debug(f"🧪 Тест-индикатор: {sel}")
-            return True
+    sel, loc = await page_utils.first_visible_match(page, TEST_INDICATORS)
+    if loc is not None:
+        logger.debug(f"🧪 Тест-индикатор: {sel}")
+        return True
     return False
 
 
@@ -189,13 +176,13 @@ async def is_other_country_modal(page) -> bool:
     return loc is not None
 
 
-async def is_vacancy_archived(service: HHResponseService, page) -> bool:
+async def is_vacancy_archived(page) -> bool:
     """Вакансия в архиве — отклик невозможен."""
     _, loc = await page_utils.first_visible_match(page, ARCHIVED_SELECTORS)
     if loc is not None:
         return True
     for pattern in ARCHIVED_TEXT_PATTERNS:
-        if await service._has_visible_text_pattern(page, pattern):
+        if await has_visible_text_pattern(page, pattern):
             return True
     return False
 
@@ -209,12 +196,12 @@ async def is_login_required(page) -> bool:
     return False
 
 
-async def has_success_marker(service: HHResponseService, page) -> bool:
+async def has_success_marker(page) -> bool:
     _, loc = await page_utils.first_visible_match(page, SUCCESS_SELECTORS)
     if loc is not None:
         return True
     for pattern in SUCCESS_TEXT_PATTERNS:
-        if await service._has_visible_text_pattern(page, pattern):
+        if await has_visible_text_pattern(page, pattern):
             return True
     return False
 

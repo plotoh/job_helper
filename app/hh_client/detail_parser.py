@@ -7,12 +7,11 @@ from playwright.async_api import BrowserContext
 
 from app.hh_client import debug_dump, page_utils
 from app.hh_client.interfaces import IVacancyDetailParser
-from app.hh_client.selectors.detail import (
-    ARCHIVE_SELECTORS as ARCHIVE_SELECTORS,
-)
+from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 from app.hh_client.selectors.detail import (
     DESCRIPTION_SELECTOR,
     EXPERIENCE_SELECTOR,
+    NO_EXPERIENCE_MARKERS,
     SALARY_SELECTOR,
     SKILL_FALLBACK_SELECTORS,
     SKILL_ITEM_SELECTORS,
@@ -32,7 +31,7 @@ def _parse_experience(exp_text: str) -> Optional[Tuple[int, int]]:
     if not exp_text:
         return None
     text = exp_text.lower().strip()
-    if "нет опыта" in text or "без опыта" in text:
+    if any(marker in text for marker in NO_EXPERIENCE_MARKERS):
         return 0, 0
     numbers = re.findall(r'\d+', text)
     if len(numbers) == 2:
@@ -67,18 +66,12 @@ class HHVacancyDetailParser(IVacancyDetailParser):
         return cleaned or None
 
     async def _is_archived(self, page) -> bool:
-        _, loc = await page_utils.first_visible_match(page, ARCHIVE_SELECTORS)
+        _, loc = await page_utils.first_visible_match(page, ARCHIVED_SELECTORS)
         return loc is not None
 
-    async def _collect_skills(self, page) -> List[str]:
+    async def _collect_skill_texts(self, page, selectors) -> List[str]:
         skills: List[str] = []
-
-        def add(text: Optional[str]) -> None:
-            cleaned = (text or "").strip()
-            if cleaned and cleaned not in skills:
-                skills.append(cleaned)
-
-        for selector in SKILL_ITEM_SELECTORS:
+        for selector in selectors:
             try:
                 items = page.locator(selector)
                 count = await items.count()
@@ -86,36 +79,31 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                 continue
             for i in range(count):
                 try:
-                    add(await items.nth(i).text_content())
+                    raw_text = await items.nth(i).text_content()
                 except Exception:
                     continue
-            if skills:
-                return skills
-
-        for selector in SKILL_FALLBACK_SELECTORS:
-            try:
-                items = page.locator(selector)
-                count = await items.count()
-            except Exception:
-                continue
-            for i in range(count):
-                try:
-                    add(await items.nth(i).text_content())
-                except Exception:
-                    continue
+                cleaned = (raw_text or "").strip()
+                if cleaned and cleaned not in skills:
+                    skills.append(cleaned)
             if skills:
                 return skills
         return skills
 
-    async def _collect_work_format(self, page) -> Optional[str]:
+    async def _collect_skills(self, page) -> List[str]:
+        skills = await self._collect_skill_texts(page, SKILL_ITEM_SELECTORS)
+        if skills:
+            return skills
+        return await self._collect_skill_texts(page, SKILL_FALLBACK_SELECTORS)
+
+    async def _collect_work_format_labels(self, page) -> List[str]:
         parts: List[str] = []
         for selector in WORK_FORMAT_SELECTORS:
             text = await self._first_text(page, selector)
             if text and text not in parts:
                 parts.append(text)
-        if parts:
-            return "; ".join(parts)
+        return parts
 
+    async def _find_work_format_fallback(self, page) -> Optional[str]:
         # Старый fallback: ищем подходящий пункт в raw-info.
         try:
             info_items = page.locator(WORK_FORMAT_RAW_INFO_SELECTOR)
@@ -132,6 +120,49 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                 return text
         return None
 
+    async def _collect_work_format(self, page) -> Optional[str]:
+        parts = await self._collect_work_format_labels(page)
+        if parts:
+            return "; ".join(parts)
+        return await self._find_work_format_fallback(page)
+
+    async def _wait_for_ready(self, page) -> Optional[str]:
+        async def _ready_check():
+            if await self._is_archived(page):
+                return "archived"
+            _, title = await page_utils.first_visible_match(page, TITLE_SELECTORS)
+            if title is not None:
+                return "title"
+            return None
+
+        return await page_utils.poll_until(
+            _ready_check,
+            timeout=READY_TIMEOUT_SECONDS,
+            interval=POLL_INTERVAL_SECONDS,
+        )
+
+    async def _collect_details(self, page, details: Dict[str, Any]) -> None:
+        # Зарплата
+        salary_text = await self._first_text(page, SALARY_SELECTOR)
+        if salary_text:
+            details["salary"] = salary_text
+
+        # Опыт
+        exp_text = await self._first_text(page, EXPERIENCE_SELECTOR)
+        if exp_text:
+            details["experience"] = _parse_experience(exp_text)
+
+        # Формат работы
+        details["work_format"] = await self._collect_work_format(page)
+
+        # Навыки
+        details["skills"] = await self._collect_skills(page)
+
+        # Описание
+        desc_text = await self._first_text(page, DESCRIPTION_SELECTOR)
+        if desc_text:
+            details["description"] = desc_text
+
     async def parse(self, url: str, context: BrowserContext) -> Dict[str, Any]:
         details: Dict[str, Any] = {
             "salary": None,
@@ -145,20 +176,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
             await page.goto(url, wait_until="domcontentloaded", timeout=45000)
             await self._handle_dialogs(page)
 
-            async def _ready_check():
-                if await self._is_archived(page):
-                    return "archived"
-                _, title = await page_utils.first_visible_match(page, TITLE_SELECTORS)
-                if title is not None:
-                    return "title"
-                return None
-
-            ready = await page_utils.poll_until(
-                _ready_check,
-                timeout=READY_TIMEOUT_SECONDS,
-                interval=POLL_INTERVAL_SECONDS,
-            )
-
+            ready = await self._wait_for_ready(page)
             if ready == "archived":
                 logger.info(f"📦 Вакансия в архиве: {url}")
                 return details
@@ -168,27 +186,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                 await self._dump_page_debug(page, url)
                 return details
 
-            # Зарплата
-            salary_text = await self._first_text(page, SALARY_SELECTOR)
-            if salary_text:
-                details["salary"] = salary_text
-
-            # Опыт
-            exp_text = await self._first_text(page, EXPERIENCE_SELECTOR)
-            if exp_text:
-                details["experience"] = _parse_experience(exp_text)
-
-            # Формат работы
-            details["work_format"] = await self._collect_work_format(page)
-
-            # Навыки
-            details["skills"] = await self._collect_skills(page)
-
-            # Описание
-            desc_text = await self._first_text(page, DESCRIPTION_SELECTOR)
-            if desc_text:
-                details["description"] = desc_text
-
+            await self._collect_details(page, details)
         except Exception as e:
             logger.error(f"Ошибка при парсинге {url}: {e}")
             raise

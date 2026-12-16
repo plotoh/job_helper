@@ -4,16 +4,14 @@ import logging
 from app.hh_client import debug_dump, page_utils
 from app.hh_client.interfaces import IVacancyListParser
 from app.hh_client.selectors.list import (
-    BLOCKED_SELECTORS as BLOCKED_SELECTORS,
-)
-from app.hh_client.selectors.list import (
+    BLOCKED_SELECTORS,
     BLOCKED_TITLE_MARKERS,
     CARD_FALLBACK_LINK_SELECTOR,
+    CARD_SELECTOR,
     CARD_TITLE_LINK_SELECTOR,
     CARD_TITLE_TEXT_SELECTORS,
+    EMPTY_RESULTS_SELECTOR,
 )
-from app.hh_client.selectors.list import CARD_SELECTOR as CARD_SELECTOR
-from app.hh_client.selectors.list import EMPTY_RESULTS_SELECTOR as EMPTY_RESULTS_SELECTOR
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +26,37 @@ class ParsingBlockedError(RuntimeError):
         self.kind = kind
         self.reason = reason
         super().__init__(f"hh.ru search blocked ({kind}): {reason}")
+
+
+def _build_page_url(url: str, page: int, order_by_publication: bool) -> str:
+    params = [url if "?" in url else url + "?"]
+    params.append(f"page={page}")
+    if order_by_publication:
+        params.append("order_by=publication_time")
+    return "&".join(params)
+
+
+def _raise_if_blocked_response(response, page: int) -> None:
+    status = getattr(response, "status", None)
+    if status == 429:
+        logger.error(f"⛔ hh.ru вернул HTTP 429 на странице поиска {page}")
+        raise ParsingBlockedError("rate_limit", "HTTP 429")
+    if status == 403:
+        logger.error(f"⛔ hh.ru вернул HTTP 403 на странице поиска {page}")
+        raise ParsingBlockedError("access_denied", "HTTP 403")
+
+
+async def _dump_unknown_list_state(page_obj, page: int) -> None:
+    logger.warning(
+        "Не дождались карточек или блока пустого поиска — "
+        "страница не распознана (таймаут/сбой загрузки)"
+    )
+    try:
+        await debug_dump.dump_page_debug(
+            page_obj, f"list_unknown_p{page}", screenshot=False
+        )
+    except Exception:
+        pass
 
 
 class HHVacancyListParser(IVacancyListParser):
@@ -82,7 +111,15 @@ class HHVacancyListParser(IVacancyListParser):
         vacancy_id = link.split("/vacancy/")[-1].split("?")[0].split("#")[0]
         return vacancy_id or None
 
-    async def _read_card(self, card):
+    @staticmethod
+    def _normalize_link(link: str) -> str:
+        if link.startswith("/"):
+            return "https://hh.ru" + link
+        if link.startswith("//"):
+            return "https:" + link
+        return link
+
+    async def _read_card_link(self, card):
         link = None
         try:
             link_locator = card.locator(CARD_TITLE_LINK_SELECTOR).first
@@ -97,18 +134,9 @@ class HHVacancyListParser(IVacancyListParser):
                     link = await fallback_link.get_attribute("href")
             except Exception:
                 link = None
-        if not link:
-            return None
+        return link
 
-        if link.startswith("/"):
-            link = "https://hh.ru" + link
-        elif link.startswith("//"):
-            link = "https:" + link
-
-        vacancy_id = self._extract_vacancy_id(link)
-        if not vacancy_id:
-            return None
-
+    async def _read_card_title(self, card):
         title = None
         for sel in CARD_TITLE_TEXT_SELECTORS:
             try:
@@ -119,50 +147,53 @@ class HHVacancyListParser(IVacancyListParser):
                 title = None
             if title and title.strip():
                 break
+        return title
 
+    async def _read_card(self, card):
+        link = await self._read_card_link(card)
+        if not link:
+            return None
+
+        link = self._normalize_link(link)
+        vacancy_id = self._extract_vacancy_id(link)
+        if not vacancy_id:
+            return None
+
+        title = await self._read_card_title(card)
         return {
             "id": vacancy_id,
             "title": (title or "").strip() or "Без названия",
             "url": link,
         }
 
-    async def fetch_ids(self, url: str, page: int, context, order_by_publication: bool = False):
+    async def _collect_cards(self, page_obj, page: int):
         vacancies = []
-        params = []
-        if "?" in url:
-            params.append(url)
-        else:
-            params.append(url + "?")
-        params.append(f"page={page}")
-        if order_by_publication:
-            params.append("order_by=publication_time")
-        page_url = "&".join(params)  # = f"{url}&page={page}" if "?" in url else f"{url}?page={page}"
+        cards = page_obj.locator(CARD_SELECTOR)
+        count = await cards.count()
+        logger.info(f"Найдено вакансий на странице {page}: {count}")
+        for i in range(count):
+            try:
+                vacancy = await self._read_card(cards.nth(i))
+            except Exception as e:
+                logger.debug(f"Не удалось разобрать карточку {i}: {e}")
+                continue
+            if vacancy is not None:
+                vacancies.append(vacancy)
+        return vacancies
+
+    async def fetch_ids(self, url: str, page: int, context, order_by_publication: bool = False):
+        page_url = _build_page_url(url, page, order_by_publication)
         logger.info(f"Переход на страницу поиска: {page_url}")
         page_obj = await context.new_page()
         try:
             response = await page_obj.goto(
                 page_url, wait_until="domcontentloaded", timeout=30000
             )
-            status = getattr(response, "status", None)
-            if status == 429:
-                logger.error(f"⛔ hh.ru вернул HTTP 429 на странице поиска {page}")
-                raise ParsingBlockedError("rate_limit", "HTTP 429")
-            if status == 403:
-                logger.error(f"⛔ hh.ru вернул HTTP 403 на странице поиска {page}")
-                raise ParsingBlockedError("access_denied", "HTTP 403")
+            _raise_if_blocked_response(response, page)
 
             state = await self._wait_for_list_state(page_obj)
             if state is None:
-                logger.warning(
-                    "Не дождались карточек или блока пустого поиска — "
-                    "страница не распознана (таймаут/сбой загрузки)"
-                )
-                try:
-                    await debug_dump.dump_page_debug(
-                        page_obj, f"list_unknown_p{page}", screenshot=False
-                    )
-                except Exception:
-                    pass
+                await _dump_unknown_list_state(page_obj, page)
                 return []
             if state[0] == "blocked":
                 logger.error(
@@ -173,17 +204,6 @@ class HHVacancyListParser(IVacancyListParser):
                 logger.info(f"Страница поиска {page} пуста: вакансий не найдено")
                 return []
 
-            cards = page_obj.locator(CARD_SELECTOR)
-            count = await cards.count()
-            logger.info(f"Найдено вакансий на странице {page}: {count}")
-            for i in range(count):
-                try:
-                    vacancy = await self._read_card(cards.nth(i))
-                except Exception as e:
-                    logger.debug(f"Не удалось разобрать карточку {i}: {e}")
-                    continue
-                if vacancy is not None:
-                    vacancies.append(vacancy)
+            return await self._collect_cards(page_obj, page)
         finally:
             await page_obj.close()
-        return vacancies

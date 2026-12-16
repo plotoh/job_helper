@@ -7,7 +7,7 @@ CARD_TITLE_LINK_SELECTOR: Selector = '[data-qa="serp-item__title"]'
 CARD_FALLBACK_LINK_SELECTOR: Selector = 'a[href*="/vacancy/"]'
 CARD_TITLE_TEXT_SELECTORS: SelectorList = [
     '[data-qa="serp-item__title-text"]',
-    '[data-qa="serp-item__title"]',
+    CARD_TITLE_LINK_SELECTOR,
 ]
 EMPTY_RESULTS_SELECTOR: Selector = '[data-qa="empty-vacancy-search-block"]'
 BLOCKED_SELECTORS: SelectorList = [

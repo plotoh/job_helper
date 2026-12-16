@@ -1,7 +1,6 @@
 # app/hh_client/selectors/detail.py
 """Селекторы и текстовые маркеры страницы вакансии hh.ru."""
 from app.hh_client.selectors.base import Selector, SelectorList
-from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 
 TITLE_SELECTORS: SelectorList = [
     '[data-qa="vacancy-title"]',
@@ -9,8 +8,6 @@ TITLE_SELECTORS: SelectorList = [
     'h1.bloko-header-section-1',
     'h1',
 ]
-
-ARCHIVE_SELECTORS: SelectorList = ARCHIVED_SELECTORS
 
 # Актуальные Magritte-селекторы + старые fallback-и.
 WORK_FORMAT_SELECTORS: SelectorList = [
@@ -39,3 +36,8 @@ SKILL_FALLBACK_SELECTORS: SelectorList = [
 SALARY_SELECTOR: Selector = '[data-qa="vacancy-salary"]'
 EXPERIENCE_SELECTOR: Selector = '[data-qa="vacancy-experience"]'
 DESCRIPTION_SELECTOR: Selector = '[data-qa="vacancy-description"]'
+
+NO_EXPERIENCE_MARKERS: tuple[str, ...] = (
+    "нет опыта",
+    "без опыта",
+)

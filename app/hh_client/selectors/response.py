@@ -3,14 +3,18 @@
 from app.hh_client.selectors.base import Selector, SelectorList
 from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 
-# Гость: форма логина/регистрации или кнопка входа в шапке.
-GUEST_MARKERS: SelectorList = [
+_GUEST_FORM_SELECTORS: SelectorList = [
     'form[data-qa="auth-form"]',
     'form[data-qa="account-login-form"]',
     '[data-qa="applicant-login-card"]',
     '[data-qa="applicant-login-input-email"]',
     '[data-qa="expand-login-by-password"]',
     'input[data-qa="login"]',
+]
+
+# Гость: форма логина/регистрации или кнопка входа в шапке.
+GUEST_MARKERS: SelectorList = [
+    *_GUEST_FORM_SELECTORS,
     '[data-qa="account-signup-email"]',
     'a[data-qa*="mainmenu_loginButton"]',
     'button[data-qa*="mainmenu_loginButton"]',
@@ -18,43 +22,34 @@ GUEST_MARKERS: SelectorList = [
 
 # Сильные гостевые маркеры для fallback по DOM (на случай скрытых mobile-дублей).
 GUEST_FORM_FALLBACK_MARKERS: SelectorList = [
-    'form[data-qa="auth-form"]',
-    'form[data-qa="account-login-form"]',
-    '[data-qa="applicant-login-card"]',
+    *_GUEST_FORM_SELECTORS[:3],
     '[data-qa="account-type-cards"]',
 ]
 
 LOGIN_FORM_SELECTORS: SelectorList = [
-    '[data-qa="account-login-form"]',
-    'form[data-qa="auth-form"]',
-    '[data-qa="applicant-login-card"]',
-    '[data-qa="applicant-login-input-email"]',
-    '[data-qa="expand-login-by-password"]',
-    'input[data-qa="login"]',
+    _GUEST_FORM_SELECTORS[1],
+    _GUEST_FORM_SELECTORS[0],
+    *_GUEST_FORM_SELECTORS[2:],
+]
+
+_LOGGED_IN_BASE_SELECTORS: SelectorList = [
+    '[data-qa*="mainmenu_logoffUser"]',
+    '[data-qa="applicant-header-resumes"]',
+    '[data-qa*="mainmenu_profile-link"]',
+    '[data-qa*="mainmenu_vacancyResponses"]',
+    '[data-qa="profileAndResumes-button"]',
+    '[data-qa="applicantProfileDesktopDrop-button"]',
+    '[data-qa="vacancyResponses-button"]',
 ]
 
 # Авторизованный пользователь: актуальная Magritte-шапка + старые маркеры.
 LOGGED_IN_MARKERS: SelectorList = [
-    '[data-qa*="mainmenu_logoffUser"]',
-    '[data-qa="applicant-header-resumes"]',
-    '[data-qa*="mainmenu_profile-link"]',
-    '[data-qa*="mainmenu_vacancyResponses"]',
-    '[data-qa="profileAndResumes-button"]',
-    '[data-qa="applicantProfileDesktopDrop-button"]',
-    '[data-qa="vacancyResponses-button"]',
+    *_LOGGED_IN_BASE_SELECTORS,
     '[data-qa="applicantProfileDesktopDrop"]',
 ]
 
 # Логаут может лежать в закрытом меню — присутствие в DOM тоже явный признак входа.
-LOGGED_IN_DOM_FALLBACK_MARKERS: SelectorList = [
-    '[data-qa*="mainmenu_logoffUser"]',
-    '[data-qa="applicant-header-resumes"]',
-    '[data-qa*="mainmenu_profile-link"]',
-    '[data-qa*="mainmenu_vacancyResponses"]',
-    '[data-qa="profileAndResumes-button"]',
-    '[data-qa="applicantProfileDesktopDrop-button"]',
-    '[data-qa="vacancyResponses-button"]',
-]
+LOGGED_IN_DOM_FALLBACK_MARKERS: SelectorList = list(_LOGGED_IN_BASE_SELECTORS)
 
 RESPOND_BUTTON_SELECTORS: SelectorList = [
     'a[data-qa="vacancy-response-link-top"]',
@@ -127,17 +122,19 @@ ARCHIVED_TEXT_PATTERNS: tuple[str, ...] = (
     r'Вакансия в архиве',
 )
 
+_RELOCATION_WARNING_CONFIRM_SELECTOR: Selector = '[data-qa="relocation-warning-confirm"]'
+
 # Модалка «вакансия в другой стране» (актуальные Magritte data-qa + старые).
 OTHER_COUNTRY_MODAL_SELECTORS: SelectorList = [
     '[data-qa="relocation-warning-title"]',
-    '[data-qa="relocation-warning-confirm"]',
+    _RELOCATION_WARNING_CONFIRM_SELECTOR,
     '[data-qa="relocation-warning"]',
     '[data-qa="vacancy-response-relocation-warning"]',
     '[data-qa="other-country-warning"]',
 ]
 
 OTHER_COUNTRY_CONFIRM_SELECTORS: SelectorList = [
-    '[data-qa="relocation-warning-confirm"]',
+    _RELOCATION_WARNING_CONFIRM_SELECTOR,
     '[data-qa="relocation-warning-submit"]',
     '[data-qa="apply-anyway"]',
     'button:has-text("Всё равно откликнуться")',

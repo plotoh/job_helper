@@ -22,6 +22,8 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Callable, Iterable
 
+# Реэкспорт сохранён для совместимости: тесты патчат page_utils.settings
+# и вызывают page_utils.dump_page_debug.
 from app.config import settings as settings
 from app.hh_client.debug_dump import dump_page_debug as dump_page_debug
 from app.hh_client.selectors.common import DIALOG_DISMISS_SELECTORS

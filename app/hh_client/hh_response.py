@@ -12,10 +12,6 @@ from playwright.async_api import BrowserContext
 
 from app.hh_client import debug_dump, page_utils, response_actions, response_states
 from app.hh_client.interfaces import IResponseService
-from app.hh_client.response_actions import (
-    ATTACH_OUTCOME_WAIT_SECONDS,
-    SUBMIT_OUTCOME_WAIT_SECONDS,
-)
 from app.hh_client.response_errors import (
     AuthUndeterminedError,
     TransientResponseError,
@@ -23,13 +19,15 @@ from app.hh_client.response_errors import (
     status_from_error_code,
 )
 from app.hh_client.response_result import ResponseResult
-from app.hh_client.response_states import (
+from app.hh_client.response_status import ResponseStatus
+from app.hh_client.response_timing import (
+    ATTACH_OUTCOME_WAIT_SECONDS,
     AUTH_WAIT_SECONDS,
     POLL_INTERVAL_SECONDS,
     POST_CLICK_WAIT_SECONDS,
     PRE_RESPONSE_WAIT_SECONDS,
+    SUBMIT_OUTCOME_WAIT_SECONDS,
 )
-from app.hh_client.response_status import ResponseStatus
 from app.hh_client.selectors.response import (
     ALREADY_RESPONDED_ERROR_CODES,
     ALREADY_RESPONDED_SELECTORS,
@@ -112,13 +110,13 @@ class HHResponseService(IResponseService):
         await page_utils.handle_dialogs(page)
 
     async def _close_overlays(self, page):
-        await response_actions.close_overlays(self, page)
+        await response_actions.close_overlays(page)
 
     async def _probe_auth_state(self, page) -> bool | None:
         return await response_states.probe_auth_state(page)
 
     async def _is_logged_in(self, page, timeout: float = 0.0) -> bool | None:
-        return await response_states.is_logged_in(self, page, timeout=timeout)
+        return await response_states.is_logged_in(page, timeout=timeout)
 
     async def _safe_click(
             self,
@@ -143,7 +141,7 @@ class HHResponseService(IResponseService):
         return await response_states.find_attach_button(page)
 
     async def _is_already_responded(self, page) -> bool:
-        return await response_states.is_already_responded(self, page)
+        return await response_states.is_already_responded(page)
 
     async def _get_error_code(self, page) -> str | None:
         return await response_states.get_error_code(page)
@@ -156,19 +154,19 @@ class HHResponseService(IResponseService):
         return await response_states.has_error_notification(page)
 
     async def _is_test_modal(self, page) -> bool:
-        return await response_states.is_test_modal(self, page)
+        return await response_states.is_test_modal(page)
 
     async def _is_other_country_modal(self, page) -> bool:
         return await response_states.is_other_country_modal(page)
 
     async def _is_vacancy_archived(self, page) -> bool:
-        return await response_states.is_vacancy_archived(self, page)
+        return await response_states.is_vacancy_archived(page)
 
     async def _is_login_required(self, page) -> bool:
         return await response_states.is_login_required(page)
 
     async def _has_success_marker(self, page) -> bool:
-        return await response_states.has_success_marker(self, page)
+        return await response_states.has_success_marker(page)
 
     async def _find_letter_field(self, page_or_frame):
         return await response_states.find_letter_field(page_or_frame)
@@ -289,8 +287,8 @@ class HHResponseService(IResponseService):
             if logged_in is None:
                 # Гадать нельзя: если сессия истекла, а вёрстка не показала
                 # форму логина, отклик уйдёт «в никуда» и станет терминальным
-                # outcome_unknown — вакансия и квота сгорят. Поэтому это
-                # транзиентный сбой: один повтор, затем failed, а серия из 3
+                # неподтверждённым откликом — вакансия и квота сгорят. Поэтому
+                # это транзиентный сбой: один повтор, затем failed, а серия из 3
                 # подряд останавливает аккаунт (см. AccountWorker._do_response).
                 await self._dump_page_debug(page, "auth_undetermined")
                 raise AuthUndeterminedError(
