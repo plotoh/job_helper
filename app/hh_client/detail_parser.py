@@ -5,40 +5,24 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from playwright.async_api import BrowserContext
 
-from app.hh_client import page_utils
+from app.hh_client import debug_dump, page_utils
 from app.hh_client.interfaces import IVacancyDetailParser
+from app.hh_client.selectors.detail import (
+    ARCHIVE_SELECTORS as ARCHIVE_SELECTORS,
+)
+from app.hh_client.selectors.detail import (
+    DESCRIPTION_SELECTOR,
+    EXPERIENCE_SELECTOR,
+    SALARY_SELECTOR,
+    SKILL_FALLBACK_SELECTORS,
+    SKILL_ITEM_SELECTORS,
+    TITLE_SELECTORS,
+    WORK_FORMAT_FALLBACK_MARKERS,
+    WORK_FORMAT_RAW_INFO_SELECTOR,
+    WORK_FORMAT_SELECTORS,
+)
 
 logger = logging.getLogger(__name__)
-
-TITLE_SELECTORS = [
-    '[data-qa="vacancy-title"]',
-    'h1[data-qa="vacancy-title"]',
-    'h1.bloko-header-section-1',
-    'h1',
-]
-
-ARCHIVE_SELECTORS = [
-    '[data-qa="vacancy-title-archived-text"]',
-    '[data-qa="vacancy-archive-description"]',
-    '[data-qa="vacancy-view-vacancies-from-search"]',
-]
-
-# Актуальные Magritte-селекторы + старые fallback-и.
-WORK_FORMAT_SELECTORS = [
-    '[data-qa="work-formats-text"]',
-    '[data-qa="common-employment-text"]',
-    '[data-qa="vacancy-hiring-formats"]',
-    '[data-qa="vacancy-employment-mode"]',
-]
-
-SKILL_ITEM_SELECTORS = [
-    '[data-qa="skills-element"]',
-]
-
-SKILL_FALLBACK_SELECTORS = [
-    '[data-qa="vacancy-skill-list"] [data-qa="bloko-tag__text"]',
-    '[data-qa="bloko-tag__text"]',
-]
 
 READY_TIMEOUT_SECONDS = 8.0
 POLL_INTERVAL_SECONDS = 0.25
@@ -66,7 +50,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
     async def _dump_page_debug(self, page, url: str):
         m = re.search(r'/vacancy/(\d+)', url)
         vac_id = m.group(1) if m else "unknown"
-        await page_utils.dump_page_debug(page, f"detail_fail_{vac_id}", screenshot=False)
+        await debug_dump.dump_page_debug(page, f"detail_fail_{vac_id}", screenshot=False)
 
     async def _first_text(self, page, selector: str) -> Optional[str]:
         try:
@@ -134,7 +118,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
 
         # Старый fallback: ищем подходящий пункт в raw-info.
         try:
-            info_items = page.locator('[data-qa="vacancy-view-raw-info__item"]')
+            info_items = page.locator(WORK_FORMAT_RAW_INFO_SELECTOR)
             count = await info_items.count()
         except Exception:
             count = 0
@@ -144,10 +128,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
             except Exception:
                 continue
             low = text.lower()
-            if text and any(
-                key in low
-                for key in ("удален", "удалён", "гибрид", "офис", "на месте")
-            ):
+            if text and any(key in low for key in WORK_FORMAT_FALLBACK_MARKERS):
                 return text
         return None
 
@@ -188,12 +169,12 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                 return details
 
             # Зарплата
-            salary_text = await self._first_text(page, '[data-qa="vacancy-salary"]')
+            salary_text = await self._first_text(page, SALARY_SELECTOR)
             if salary_text:
                 details["salary"] = salary_text
 
             # Опыт
-            exp_text = await self._first_text(page, '[data-qa="vacancy-experience"]')
+            exp_text = await self._first_text(page, EXPERIENCE_SELECTOR)
             if exp_text:
                 details["experience"] = _parse_experience(exp_text)
 
@@ -204,7 +185,7 @@ class HHVacancyDetailParser(IVacancyDetailParser):
             details["skills"] = await self._collect_skills(page)
 
             # Описание
-            desc_text = await self._first_text(page, '[data-qa="vacancy-description"]')
+            desc_text = await self._first_text(page, DESCRIPTION_SELECTOR)
             if desc_text:
                 details["description"] = desc_text
 

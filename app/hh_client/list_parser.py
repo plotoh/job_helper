@@ -1,18 +1,22 @@
 # app/hh_client/list_parser.py
 import logging
 
-from app.hh_client import page_utils
+from app.hh_client import debug_dump, page_utils
 from app.hh_client.interfaces import IVacancyListParser
+from app.hh_client.selectors.list import (
+    BLOCKED_SELECTORS as BLOCKED_SELECTORS,
+)
+from app.hh_client.selectors.list import (
+    BLOCKED_TITLE_MARKERS,
+    CARD_FALLBACK_LINK_SELECTOR,
+    CARD_TITLE_LINK_SELECTOR,
+    CARD_TITLE_TEXT_SELECTORS,
+)
+from app.hh_client.selectors.list import CARD_SELECTOR as CARD_SELECTOR
+from app.hh_client.selectors.list import EMPTY_RESULTS_SELECTOR as EMPTY_RESULTS_SELECTOR
 
 logger = logging.getLogger(__name__)
 
-CARD_SELECTOR = '[data-qa="vacancy-serp__vacancy"]'
-EMPTY_RESULTS_SELECTOR = '[data-qa="empty-vacancy-search-block"]'
-BLOCKED_SELECTORS = [
-    '[data-qa="captcha"]',
-    'form[action*="captcha"]',
-    'iframe[src*="captcha"]',
-]
 LIST_READY_TIMEOUT_SECONDS = 15.0
 POLL_INTERVAL_SECONDS = 0.25
 
@@ -40,10 +44,7 @@ class HHVacancyListParser(IVacancyListParser):
         except Exception:
             title = ""
         low_title = title.lower()
-        if any(
-            marker in low_title
-            for marker in ("captcha", "капч", "подтвердите", "доступ ограничен")
-        ):
+        if any(marker in low_title for marker in BLOCKED_TITLE_MARKERS):
             return f"title={title[:80]!r}"
         return None
 
@@ -84,14 +85,14 @@ class HHVacancyListParser(IVacancyListParser):
     async def _read_card(self, card):
         link = None
         try:
-            link_locator = card.locator('[data-qa="serp-item__title"]').first
+            link_locator = card.locator(CARD_TITLE_LINK_SELECTOR).first
             if await link_locator.count() > 0:
                 link = await link_locator.get_attribute("href")
         except Exception:
             link = None
         if not link:
             try:
-                fallback_link = card.locator('a[href*="/vacancy/"]').first
+                fallback_link = card.locator(CARD_FALLBACK_LINK_SELECTOR).first
                 if await fallback_link.count() > 0:
                     link = await fallback_link.get_attribute("href")
             except Exception:
@@ -109,7 +110,7 @@ class HHVacancyListParser(IVacancyListParser):
             return None
 
         title = None
-        for sel in ('[data-qa="serp-item__title-text"]', '[data-qa="serp-item__title"]'):
+        for sel in CARD_TITLE_TEXT_SELECTORS:
             try:
                 title_locator = card.locator(sel).first
                 if await title_locator.count() > 0:
@@ -157,7 +158,7 @@ class HHVacancyListParser(IVacancyListParser):
                     "страница не распознана (таймаут/сбой загрузки)"
                 )
                 try:
-                    await page_utils.dump_page_debug(
+                    await debug_dump.dump_page_debug(
                         page_obj, f"list_unknown_p{page}", screenshot=False
                     )
                 except Exception:
