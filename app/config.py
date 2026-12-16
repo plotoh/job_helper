@@ -50,6 +50,8 @@ class Settings(BaseSettings):
 
     # Playwright
     PLAYWRIGHT_HEADLESS: bool = True
+    # Persistent-профили Chromium (по одному каталогу на аккаунт/профиль).
+    PROFILES_DIR: str = "profiles"
 
     # Параметры рабочего дня и пауз
     WORK_START_HOUR: int = 9
@@ -73,6 +75,9 @@ class Settings(BaseSettings):
     PROXY_PASSWORD: Optional[str] = None
 
     DAILY_PARSING_LIMIT: int = 200
+    # Cooldown парсинга после captcha/HTTP 429: экспоненциально от base до max.
+    PARSING_BLOCK_BASE_COOLDOWN_SECONDS: int = 900
+    PARSING_BLOCK_MAX_COOLDOWN_SECONDS: int = 4 * 3600
     VACANCY_TTL_DAYS: int = 45
     MAX_USES_PER_VACANCY: int = 2
     ERROR_REPORT_HOUR: int = 19

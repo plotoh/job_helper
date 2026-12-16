@@ -1,13 +1,17 @@
 # app/web/routes/stats.py
-"""GET /api/stats и GET /metrics (Prometheus text)."""
+"""GET /api/stats, /metrics и /api/questionnaires."""
 from datetime import timedelta
+from typing import Optional
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import PlainTextResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import stats as db_stats
+from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
+from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
 from app.web.deps import get_session
 
@@ -64,9 +68,51 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         "accounts_total": total_accounts,
         "responses_today": responses_success,
         "unknown_today": responses_unknown,
+        "unknown_rate_today": round(
+            db_stats.unknown_rate(responses_success, responses_unknown), 4
+        ),
         "errors_today": errors_today_total,
         "accounts": accounts_data,
     }
+
+
+@router.get("/api/questionnaires")
+async def api_questionnaires(
+    account_id: Optional[int] = None,
+    session: AsyncSession = Depends(get_session),
+):
+    """Очередь вакансий с анкетой/тестом для ручного ответа владельцем."""
+    stmt = (
+        select(
+            AccountVacancy.account_id,
+            AccountVacancy.hh_id,
+            Vacancy.title,
+            Vacancy.url,
+            AccountVacancy.response_date,
+        )
+        .join(Vacancy, Vacancy.hh_id == AccountVacancy.hh_id)
+        .where(
+            AccountVacancy.response_status
+            == ResponseStatus.TEST_REQUIRED.value
+        )
+        .order_by(AccountVacancy.response_date.desc())
+    )
+    if account_id is not None:
+        stmt = stmt.where(AccountVacancy.account_id == account_id)
+    rows = (await session.execute(stmt)).all()
+    items = [
+        {
+            "account_id": int(acc_id),
+            "hh_id": hh_id,
+            "title": title,
+            "url": url,
+            "response_date": (
+                to_msk(response_date).isoformat() if response_date else None
+            ),
+        }
+        for acc_id, hh_id, title, url, response_date in rows
+    ]
+    return {"total": len(items), "items": items}
 
 
 @router.get("/metrics")
@@ -101,6 +147,9 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         "# TYPE hhparser_responses_today gauge",
         f'hhparser_responses_today{{outcome="success"}} {responses_success}',
         f'hhparser_responses_today{{outcome="unknown"}} {responses_unknown}',
+        "# TYPE hhparser_outcome_unknown_rate_today gauge",
+        "hhparser_outcome_unknown_rate_today "
+        f"{db_stats.unknown_rate(responses_success, responses_unknown):.4f}",
         "# TYPE hhparser_response_errors_last_hour gauge",
         f"hhparser_response_errors_last_hour {errors_last_hour}",
         "# TYPE hhparser_auth_errors_last_hour gauge",

@@ -108,3 +108,71 @@ async def test_auth_streak(alerts_factory):
     alerts, metrics = await _collect()
     assert _codes(alerts) == {"auth_required_streak"}
     assert metrics["recent_error_types"] == ["auth", "auth", "auth"]
+
+
+def _seed_fresh_parsing(session, now):
+    session.add(
+        ParsingLog(
+            window_index=0,
+            started_at=now - timedelta(hours=1),
+            finished_at=now - timedelta(hours=1),
+            status="success",
+        )
+    )
+
+
+async def test_outcome_unknown_rate_alert(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+    async with alerts_factory() as session:
+        _seed_fresh_parsing(session, now)
+        for i in range(2):
+            session.add(
+                AccountVacancy(
+                    account_id=1, hh_id=f"ok{i}", responded=True,
+                    response_status="success",
+                    response_date=day_start + timedelta(hours=2),
+                )
+            )
+        for i in range(3):
+            session.add(
+                AccountVacancy(
+                    account_id=1, hh_id=f"unk{i}", responded=True,
+                    response_status="outcome_unknown",
+                    response_date=day_start + timedelta(hours=2),
+                )
+            )
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert _codes(alerts) == {"outcome_unknown_rate"}
+    assert metrics["responses_today_unknown"] == 3
+    assert metrics["responses_today_unknown_rate"] == 0.6
+
+
+async def test_outcome_unknown_rate_ignores_small_sample(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+    async with alerts_factory() as session:
+        _seed_fresh_parsing(session, now)
+        session.add_all([
+            AccountVacancy(
+                account_id=1, hh_id="ok0", responded=True,
+                response_status="success",
+                response_date=day_start + timedelta(hours=2),
+            ),
+            AccountVacancy(
+                account_id=1, hh_id="unk0", responded=True,
+                response_status="outcome_unknown",
+                response_date=day_start + timedelta(hours=2),
+            ),
+        ])
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert alerts == []
+    assert metrics["responses_today_unknown"] == 1

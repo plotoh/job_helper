@@ -30,6 +30,14 @@ NOT_UNKNOWN_ERROR = or_(
 _UNKNOWN_STATUS = "outcome_unknown"
 
 
+def unknown_rate(success_count: int, unknown_count: int) -> float:
+    """Доля outcome_unknown среди попыток отклика за период (0.0, если попыток нет)."""
+    total = success_count + unknown_count
+    if total <= 0:
+        return 0.0
+    return unknown_count / total
+
+
 async def count_total_vacancies(session: AsyncSession) -> int:
     return (
         await session.execute(select(func.count(Vacancy.hh_id)))

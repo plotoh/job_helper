@@ -30,7 +30,18 @@
    docker exec -it hhparser_db psql -U user -d hhparser -c "SELECT version_num FROM alembic_version;"
    ```
 
-   Ожидается `0004_utc_defaults`.
+   Ожидается `0005_browser_profiles`.
+
+## Что делает миграция `0005_browser_profiles`
+
+Добавляет `accounts.profile_version` и `accounts.profile_fingerprint` —
+замороженный отпечаток persistent-профиля аккаунта (UA, Client Hints,
+platform, locale, timezone, WebGL, fonts). Каталоги профилей хранятся в
+`PROFILES_DIR` (`/app/profiles` в Docker, volume `profiles`). При смене
+версии Chromium или схемы отпечатка воркер пересоздаёт отпечаток целиком и
+обновляет колонки: `context(user_agent=...)` не меняет Client Hints, поэтому
+старый UA рядом с новыми `Sec-CH-UA`/`navigator.userAgentData` недопустим.
+Volume `profiles` содержит cookies/localStorage — не копируйте его в git/образ.
 
 ## Что делает миграция `0004_utc_defaults`
 
@@ -123,7 +134,7 @@ FROM account_vacancy WHERE response_date IS NOT NULL;
 | БД пустая | `upgrade head` с нуля |
 | Есть `alembic_version` | `upgrade head` |
 | Схема в снимке `0001_baseline` (нет `accounts.updated_at`, нет индексов 0003) | штамп `0001_baseline`, затем `upgrade head` (включая конверсию 0002) |
-| Схема соответствует актуальным моделям (есть `updated_at` и все 5 индексов 0003) | штамп head, `upgrade head` — no-op |
+| Схема соответствует актуальным моделям (есть `updated_at`, `profile_version`/`profile_fingerprint` и все 5 индексов 0003) | штамп head, `upgrade head` — no-op |
 | Частичная/неизвестная комбинация | `RuntimeError` с деталями — ручная проверка, мигратор ничего не применяет |
 
 Перед первым запуском на существующей БД проверьте на копии:

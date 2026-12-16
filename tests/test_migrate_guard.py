@@ -16,7 +16,9 @@ def _model_columns() -> dict[str, set[str]]:
 
 def _baseline_columns() -> dict[str, set[str]]:
     columns = _model_columns()
-    columns["accounts"].discard("updated_at")
+    columns["accounts"].difference_update(
+        {"updated_at", "profile_version", "profile_fingerprint"}
+    )
     return columns
 
 
@@ -89,4 +91,4 @@ def test_managed_indexes_match_0003_revision():
 
 def test_single_head_revision():
     heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
-    assert heads == ["0004_utc_defaults"]
+    assert heads == ["0005_browser_profiles"]

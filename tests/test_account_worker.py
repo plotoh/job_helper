@@ -188,6 +188,50 @@ async def test_exception_becomes_failed_after_max_attempts(worker, mocker, fake_
     assert last.kwargs["commit"] is False
 
 
+async def test_permanent_error_marks_failed_without_retry(
+    worker, mocker, fake_session
+):
+    """Permanent-ошибка Playwright → сразу терминальный failed, без ретраев."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(
+            status=ResponseStatus.FAILED,
+            error_type="permanent",
+            details="locator not found",
+            transient=False,
+        )
+    )
+
+    await worker._do_response(10, date.today())
+
+    err_repo.count_for_vacancy.assert_not_awaited()
+    final_calls = [
+        call for call in vac_repo.mark_responded.await_args_list
+        if call.kwargs.get("status") != "pending"
+    ]
+    assert len(final_calls) == 1
+    assert final_calls[0].kwargs["status"] == ResponseStatus.FAILED.value
+    assert final_calls[0].kwargs["commit"] is False
+    state_repo.increment_done.assert_not_awaited()
+    vac_repo.increment_used_count.assert_not_awaited()
+
+
 async def test_transaction_rolls_back_when_increment_fails(worker, mocker, fake_session):
     """Сбой внутри транзакции → commit не вызывается, исключение не глотается."""
     vacancy = mocker.Mock(
@@ -302,20 +346,28 @@ def _prepare_auth_unknown(worker, mocker, err_repo):
     return vac_repo
 
 
-async def test_auth_unknown_retries_once_then_failed(worker, mocker, fake_session):
-    """Неопределённая авторизация: один повтор, затем терминальный failed."""
+async def test_auth_unknown_exhaustion_pauses_account_without_failing_vacancy(
+    worker, mocker, fake_session
+):
+    """Исчерпание auth_unknown: пауза аккаунта, вакансия остаётся retryable (pending)."""
     err_repo = mocker.AsyncMock()
     err_repo.count_for_vacancy.return_value = 0
     vac_repo = _prepare_auth_unknown(worker, mocker, err_repo)
+    stop = mocker.patch.object(worker, "_stop_for_auth_review", AsyncMock())
 
     await worker._do_response(10, date.today())
     assert vac_repo.mark_responded.await_args.kwargs["status"] == "pending"
+    stop.assert_not_awaited()
 
     err_repo.count_for_vacancy.return_value = 1
     await worker._do_response(10, date.today())
-    assert vac_repo.mark_responded.await_args.kwargs["status"] == (
-        ResponseStatus.FAILED.value
+    # Вакансия не помечена терминальным failed, аккаунт остановлен.
+    assert vac_repo.mark_responded.await_args.kwargs["status"] == "pending"
+    assert all(
+        call.kwargs.get("status") != ResponseStatus.FAILED.value
+        for call in vac_repo.mark_responded.await_args_list
     )
+    stop.assert_awaited_once()
 
 
 async def test_three_auth_unknowns_stop_account(worker, mocker, fake_session):

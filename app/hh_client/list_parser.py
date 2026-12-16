@@ -1,15 +1,130 @@
 # app/hh_client/list_parser.py
-import asyncio
 import logging
 
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-
+from app.hh_client import page_utils
 from app.hh_client.interfaces import IVacancyListParser
 
 logger = logging.getLogger(__name__)
 
+CARD_SELECTOR = '[data-qa="vacancy-serp__vacancy"]'
+EMPTY_RESULTS_SELECTOR = '[data-qa="empty-vacancy-search-block"]'
+BLOCKED_SELECTORS = [
+    '[data-qa="captcha"]',
+    'form[action*="captcha"]',
+    'iframe[src*="captcha"]',
+]
+LIST_READY_TIMEOUT_SECONDS = 15.0
+POLL_INTERVAL_SECONDS = 0.25
+
+
+class ParsingBlockedError(RuntimeError):
+    """hh.ru показал captcha или ответил HTTP 429/403 — нужен cooldown."""
+
+    def __init__(self, kind: str, reason: str):
+        self.kind = kind
+        self.reason = reason
+        super().__init__(f"hh.ru search blocked ({kind}): {reason}")
+
 
 class HHVacancyListParser(IVacancyListParser):
+    async def _detect_blocked(self, page_obj):
+        for sel in BLOCKED_SELECTORS:
+            try:
+                loc = await page_utils.first_visible(page_obj.locator(sel))
+            except Exception:
+                loc = None
+            if loc is not None:
+                return sel
+        try:
+            title = (await page_obj.title()) or ""
+        except Exception:
+            title = ""
+        low_title = title.lower()
+        if any(
+            marker in low_title
+            for marker in ("captcha", "капч", "подтвердите", "доступ ограничен")
+        ):
+            return f"title={title[:80]!r}"
+        return None
+
+    async def _wait_for_list_state(self, page_obj):
+        async def _check():
+            blocked = await self._detect_blocked(page_obj)
+            if blocked:
+                return ("blocked", blocked)
+            try:
+                card = await page_utils.first_visible(page_obj.locator(CARD_SELECTOR))
+            except Exception:
+                card = None
+            if card is not None:
+                return ("cards", None)
+            try:
+                empty = await page_utils.first_visible(
+                    page_obj.locator(EMPTY_RESULTS_SELECTOR)
+                )
+            except Exception:
+                empty = None
+            if empty is not None:
+                return ("empty", None)
+            return None
+
+        return await page_utils.poll_until(
+            _check,
+            timeout=LIST_READY_TIMEOUT_SECONDS,
+            interval=POLL_INTERVAL_SECONDS,
+        )
+
+    @staticmethod
+    def _extract_vacancy_id(link: str | None) -> str | None:
+        if not link or "/vacancy/" not in link:
+            return None
+        vacancy_id = link.split("/vacancy/")[-1].split("?")[0].split("#")[0]
+        return vacancy_id or None
+
+    async def _read_card(self, card):
+        link = None
+        try:
+            link_locator = card.locator('[data-qa="serp-item__title"]').first
+            if await link_locator.count() > 0:
+                link = await link_locator.get_attribute("href")
+        except Exception:
+            link = None
+        if not link:
+            try:
+                fallback_link = card.locator('a[href*="/vacancy/"]').first
+                if await fallback_link.count() > 0:
+                    link = await fallback_link.get_attribute("href")
+            except Exception:
+                link = None
+        if not link:
+            return None
+
+        if link.startswith("/"):
+            link = "https://hh.ru" + link
+        elif link.startswith("//"):
+            link = "https:" + link
+
+        vacancy_id = self._extract_vacancy_id(link)
+        if not vacancy_id:
+            return None
+
+        title = None
+        for sel in ('[data-qa="serp-item__title-text"]', '[data-qa="serp-item__title"]'):
+            try:
+                title_locator = card.locator(sel).first
+                if await title_locator.count() > 0:
+                    title = await title_locator.text_content()
+            except Exception:
+                title = None
+            if title and title.strip():
+                break
+
+        return {
+            "id": vacancy_id,
+            "title": (title or "").strip() or "Без названия",
+            "url": link,
+        }
+
     async def fetch_ids(self, url: str, page: int, context, order_by_publication: bool = False):
         vacancies = []
         params = []
@@ -24,30 +139,50 @@ class HHVacancyListParser(IVacancyListParser):
         logger.info(f"Переход на страницу поиска: {page_url}")
         page_obj = await context.new_page()
         try:
-            await page_obj.goto(page_url, wait_until="domcontentloaded", timeout=30000)
-            try:
-                await page_obj.wait_for_selector('[data-qa="vacancy-serp__vacancy"]', timeout=10000)
-            except PlaywrightTimeoutError:
-                logger.warning("Карточки не найдены, страница пуста")
+            response = await page_obj.goto(
+                page_url, wait_until="domcontentloaded", timeout=30000
+            )
+            status = getattr(response, "status", None)
+            if status == 429:
+                logger.error(f"⛔ hh.ru вернул HTTP 429 на странице поиска {page}")
+                raise ParsingBlockedError("rate_limit", "HTTP 429")
+            if status == 403:
+                logger.error(f"⛔ hh.ru вернул HTTP 403 на странице поиска {page}")
+                raise ParsingBlockedError("access_denied", "HTTP 403")
+
+            state = await self._wait_for_list_state(page_obj)
+            if state is None:
+                logger.warning(
+                    "Не дождались карточек или блока пустого поиска — "
+                    "страница не распознана (таймаут/сбой загрузки)"
+                )
+                try:
+                    await page_utils.dump_page_debug(
+                        page_obj, f"list_unknown_p{page}", screenshot=False
+                    )
+                except Exception:
+                    pass
                 return []
-            await asyncio.sleep(2)
-            cards = page_obj.locator('[data-qa="vacancy-serp__vacancy"]')
+            if state[0] == "blocked":
+                logger.error(
+                    f"⛔ hh.ru показал блокировку/captcha на странице поиска: {state[1]}"
+                )
+                raise ParsingBlockedError("captcha", str(state[1]))
+            if state[0] == "empty":
+                logger.info(f"Страница поиска {page} пуста: вакансий не найдено")
+                return []
+
+            cards = page_obj.locator(CARD_SELECTOR)
             count = await cards.count()
             logger.info(f"Найдено вакансий на странице {page}: {count}")
             for i in range(count):
-                card = cards.nth(i)
-                title = await card.locator('[data-qa="serp-item__title-text"]').text_content() or "Без названия"
-                link = await card.locator('[data-qa="serp-item__title"]').get_attribute('href')
-                if link and link.startswith("/"):
-                    link = "https://hh.ru" + link
-                vacancy_id = None
-                if link and "/vacancy/" in link:
-                    vacancy_id = link.split("/vacancy/")[-1].split("?")[0]
-                vacancies.append({
-                    "id": vacancy_id,
-                    "title": title.strip(),
-                    "url": link,
-                })
+                try:
+                    vacancy = await self._read_card(cards.nth(i))
+                except Exception as e:
+                    logger.debug(f"Не удалось разобрать карточку {i}: {e}")
+                    continue
+                if vacancy is not None:
+                    vacancies.append(vacancy)
         finally:
             await page_obj.close()
         return vacancies

@@ -61,12 +61,15 @@ services:
       COOKIES_DIR: /app/cookies
       LOGS_DIR: /app/logs
       HEARTBEAT_FILE: /app/logs/heartbeat
+      PROFILES_DIR: /app/profiles
       RESPONSES_ARCHIVE_DIR: /archive/responses
     volumes:
       # Каталог (не отдельный файл): замена cookies на хосте сразу видна в volume.
       - ./cookies:/app/cookies
       - ${LOGS_HOST_DIR:-../hhparser-logs}:/app/logs
       - ${RESPONSES_ARCHIVE_HOST_DIR:-../job_helper_responses_logs}:/archive/responses
+      # Persistent-профили Chromium: по каталогу на аккаунт/профиль.
+      - profiles:/app/profiles
 
   web:
     build:
@@ -126,3 +129,4 @@ services:
 
 volumes:
   pgdata:
+  profiles:

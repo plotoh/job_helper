@@ -16,6 +16,7 @@ from app.hh_client.cookie_loader import (
     resolve_parsing_cookie_file,
 )
 from app.hh_client.cookie_watcher import CookieWatcher
+from app.hh_client.profile import ProfileFingerprint
 from app.scheduler.account_worker import AccountWorker
 from app.scheduler.daily_planner import ensure_daily_state
 from app.scheduler.healthcheck import HEARTBEAT_FILE
@@ -102,7 +103,9 @@ class Worker:
     async def _check_force_parsing(self):
         logger = logging.getLogger(__name__)
         while not self.stop_event.is_set():
-            await asyncio.sleep(10)
+            await self._interruptible_sleep(10)
+            if self.stop_event.is_set():
+                break
             force = await get_setting('force_parsing', 'false')
             if force == 'true':
                 logger.info("🚀 Принудительный запуск парсинга по запросу из веб-интерфейса")
@@ -112,6 +115,43 @@ class Worker:
 
     def _check_cookies_unique(self, accounts) -> None:
         check_cookies_unique(accounts, Path(settings.COOKIES_DIR))
+
+    async def _prepare_account_profile(self, acc) -> ProfileFingerprint:
+        """Заморозить отпечаток профиля аккаунта и сохранить его в БД.
+
+        При смене версии Chromium/схемы отпечаток пересоздаётся целиком
+        (нельзя оставлять старый UA рядом с новыми Client Hints).
+        """
+        profile_key = f"account-{acc.id}"
+        fp, refrozen = self.browser_manager.resolve_profile_fingerprint(
+            profile_key,
+            seed=f"account:{acc.id}",
+            stored_version=acc.profile_version,
+            stored_fingerprint=acc.profile_fingerprint,
+        )
+        changed = (
+            refrozen
+            or acc.profile_version != fp.version
+            or acc.profile_fingerprint is None
+        )
+        if changed:
+            async with AsyncSessionLocal() as session:
+                await AccountRepository(session).update_profile(
+                    acc.id, fp.version, fp.to_dict()
+                )
+            if acc.profile_version:
+                logging.getLogger(__name__).warning(
+                    "🧬 Аккаунт %s: отпечаток профиля пересоздан (%s -> %s)",
+                    acc.id, acc.profile_version, fp.version,
+                )
+            else:
+                logging.getLogger(__name__).info(
+                    "🧬 Аккаунт %s: отпечаток профиля заморожен (%s)",
+                    acc.id, fp.version,
+                )
+            acc.profile_version = fp.version
+            acc.profile_fingerprint = fp.to_dict()
+        return fp
 
     async def start(self):
         logger = logging.getLogger(__name__)
@@ -155,6 +195,8 @@ class Worker:
         self.parsing_context = await self.browser_manager.create_context(
             cookies_source=str(parsing_cookies),
             proxy=parsing_proxy,
+            profile_key=f"parsing-{parsing_cookies.stem}",
+            seed=f"parsing:{parsing_cookies.name}",
         )
 
         self.parsing_scheduler = ParsingScheduler(
@@ -193,9 +235,12 @@ class Worker:
                 elif acc.proxy_server:
                     logger.info(f"Account {acc.id}: прокси {acc.proxy_server}")
 
+                profile_fingerprint = await self._prepare_account_profile(acc)
                 context = await self.browser_manager.create_context(
                     cookies_source=str(cookies_file),
                     proxy=proxy,
+                    profile_key=f"account-{acc.id}",
+                    fingerprint=profile_fingerprint,
                 )
                 worker = AccountWorker(
                     account=acc,
@@ -203,6 +248,8 @@ class Worker:
                     template=self.template,
                     browser_manager=self.browser_manager,
                     cookie_file=cookies_file,
+                    profile_key=f"account-{acc.id}",
+                    profile_fingerprint=profile_fingerprint,
                 )
                 self.account_workers.append(worker)
                 self.worker_tasks.append(

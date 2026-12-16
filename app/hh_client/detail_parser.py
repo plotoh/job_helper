@@ -1,8 +1,7 @@
 # app/hh_client/detail_parser.py
-import asyncio
 import logging
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from playwright.async_api import BrowserContext
 
@@ -10,6 +9,39 @@ from app.hh_client import page_utils
 from app.hh_client.interfaces import IVacancyDetailParser
 
 logger = logging.getLogger(__name__)
+
+TITLE_SELECTORS = [
+    '[data-qa="vacancy-title"]',
+    'h1[data-qa="vacancy-title"]',
+    'h1.bloko-header-section-1',
+    'h1',
+]
+
+ARCHIVE_SELECTORS = [
+    '[data-qa="vacancy-title-archived-text"]',
+    '[data-qa="vacancy-archive-description"]',
+    '[data-qa="vacancy-view-vacancies-from-search"]',
+]
+
+# Актуальные Magritte-селекторы + старые fallback-и.
+WORK_FORMAT_SELECTORS = [
+    '[data-qa="work-formats-text"]',
+    '[data-qa="common-employment-text"]',
+    '[data-qa="vacancy-hiring-formats"]',
+    '[data-qa="vacancy-employment-mode"]',
+]
+
+SKILL_ITEM_SELECTORS = [
+    '[data-qa="skills-element"]',
+]
+
+SKILL_FALLBACK_SELECTORS = [
+    '[data-qa="vacancy-skill-list"] [data-qa="bloko-tag__text"]',
+    '[data-qa="bloko-tag__text"]',
+]
+
+READY_TIMEOUT_SECONDS = 8.0
+POLL_INTERVAL_SECONDS = 0.25
 
 
 def _parse_experience(exp_text: str) -> Optional[Tuple[int, int]]:
@@ -36,6 +68,89 @@ class HHVacancyDetailParser(IVacancyDetailParser):
         vac_id = m.group(1) if m else "unknown"
         await page_utils.dump_page_debug(page, f"detail_fail_{vac_id}", screenshot=False)
 
+    async def _first_text(self, page, selector: str) -> Optional[str]:
+        try:
+            loc = await page_utils.first_visible(page.locator(selector))
+            if loc is None:
+                return None
+            text = await loc.text_content()
+        except Exception as e:
+            logger.debug(f"Не удалось прочитать {selector}: {e}")
+            return None
+        if text is None:
+            return None
+        cleaned = text.strip()
+        return cleaned or None
+
+    async def _is_archived(self, page) -> bool:
+        _, loc = await page_utils.first_visible_match(page, ARCHIVE_SELECTORS)
+        return loc is not None
+
+    async def _collect_skills(self, page) -> List[str]:
+        skills: List[str] = []
+
+        def add(text: Optional[str]) -> None:
+            cleaned = (text or "").strip()
+            if cleaned and cleaned not in skills:
+                skills.append(cleaned)
+
+        for selector in SKILL_ITEM_SELECTORS:
+            try:
+                items = page.locator(selector)
+                count = await items.count()
+            except Exception:
+                continue
+            for i in range(count):
+                try:
+                    add(await items.nth(i).text_content())
+                except Exception:
+                    continue
+            if skills:
+                return skills
+
+        for selector in SKILL_FALLBACK_SELECTORS:
+            try:
+                items = page.locator(selector)
+                count = await items.count()
+            except Exception:
+                continue
+            for i in range(count):
+                try:
+                    add(await items.nth(i).text_content())
+                except Exception:
+                    continue
+            if skills:
+                return skills
+        return skills
+
+    async def _collect_work_format(self, page) -> Optional[str]:
+        parts: List[str] = []
+        for selector in WORK_FORMAT_SELECTORS:
+            text = await self._first_text(page, selector)
+            if text and text not in parts:
+                parts.append(text)
+        if parts:
+            return "; ".join(parts)
+
+        # Старый fallback: ищем подходящий пункт в raw-info.
+        try:
+            info_items = page.locator('[data-qa="vacancy-view-raw-info__item"]')
+            count = await info_items.count()
+        except Exception:
+            count = 0
+        for i in range(count):
+            try:
+                text = ((await info_items.nth(i).text_content()) or "").strip()
+            except Exception:
+                continue
+            low = text.lower()
+            if text and any(
+                key in low
+                for key in ("удален", "удалён", "гибрид", "офис", "на месте")
+            ):
+                return text
+        return None
+
     async def parse(self, url: str, context: BrowserContext) -> Dict[str, Any]:
         details: Dict[str, Any] = {
             "salary": None,
@@ -46,82 +161,52 @@ class HHVacancyDetailParser(IVacancyDetailParser):
         }
         page = await context.new_page()
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
             await self._handle_dialogs(page)
 
-            # --- Ожидаем заголовок по одному из селекторов ---
-            title_found = False
-            for sel in [
-                '[data-qa="vacancy-title"]',
-                'h1[data-qa="vacancy-title"]',
-                'h1.bloko-header-section-1',
-                'h1',
-            ]:
-                try:
-                    await page.wait_for_selector(sel, timeout=10000, state="visible")
-                    title_found = True
-                    break
-                except Exception:
-                    continue
+            async def _ready_check():
+                if await self._is_archived(page):
+                    return "archived"
+                _, title = await page_utils.first_visible_match(page, TITLE_SELECTORS)
+                if title is not None:
+                    return "title"
+                return None
 
-            if not title_found:
+            ready = await page_utils.poll_until(
+                _ready_check,
+                timeout=READY_TIMEOUT_SECONDS,
+                interval=POLL_INTERVAL_SECONDS,
+            )
+
+            if ready == "archived":
+                logger.info(f"📦 Вакансия в архиве: {url}")
+                return details
+
+            if ready is None:
                 logger.warning(f"Заголовок не найден на {url} — вероятно архив или регион")
                 await self._dump_page_debug(page, url)
                 return details
 
-            await asyncio.sleep(1.5)
-
             # Зарплата
-            salary_elem = page.locator('[data-qa="vacancy-salary"]')
-            if await salary_elem.count() > 0:
-                salary_text = await salary_elem.text_content()
-                details["salary"] = salary_text.strip() if salary_text else None
+            salary_text = await self._first_text(page, '[data-qa="vacancy-salary"]')
+            if salary_text:
+                details["salary"] = salary_text
 
             # Опыт
-            exp_elem = page.locator('[data-qa="vacancy-experience"]')
-            if await exp_elem.count() > 0:
-                exp_text = await exp_elem.text_content()
+            exp_text = await self._first_text(page, '[data-qa="vacancy-experience"]')
+            if exp_text:
                 details["experience"] = _parse_experience(exp_text)
 
             # Формат работы
-            format_elem = page.locator('[data-qa="vacancy-employment-mode"]')
-            if await format_elem.count() > 0:
-                work_format = await format_elem.text_content()
-                details["work_format"] = work_format.strip() if work_format else None
-            else:
-                info_items = page.locator('[data-qa="vacancy-view-raw-info__item"]')
-                count = await info_items.count()
-                for i in range(count):
-                    item = info_items.nth(i)
-                    text = await item.text_content()
-                    if text and ("удален" in text.lower() or "гибрид" in text.lower()
-                                 or "офис" in text.lower()):
-                        details["work_format"] = text.strip()
-                        break
+            details["work_format"] = await self._collect_work_format(page)
 
             # Навыки
-            skills: list = details["skills"]
-            skill_list = page.locator('[data-qa="vacancy-skill-list"]')
-            if await skill_list.count() > 0:
-                skill_items = skill_list.locator('[data-qa="bloko-tag__text"]')
-                count = await skill_items.count()
-                for i in range(count):
-                    skill_text = await skill_items.nth(i).text_content()
-                    if skill_text:
-                        skills.append(skill_text.strip())
-            else:
-                all_tags = page.locator('[data-qa="bloko-tag__text"]')
-                count = await all_tags.count()
-                for i in range(count):
-                    skill_text = await all_tags.nth(i).text_content()
-                    if skill_text:
-                        skills.append(skill_text.strip())
+            details["skills"] = await self._collect_skills(page)
 
             # Описание
-            desc_elem = page.locator('[data-qa="vacancy-description"]')
-            if await desc_elem.count() > 0:
-                description = await desc_elem.text_content()
-                details["description"] = description.strip() if description else None
+            desc_text = await self._first_text(page, '[data-qa="vacancy-description"]')
+            if desc_text:
+                details["description"] = desc_text
 
         except Exception as e:
             logger.error(f"Ошибка при парсинге {url}: {e}")

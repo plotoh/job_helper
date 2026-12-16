@@ -170,6 +170,63 @@ async def test_stats_and_metrics(client, web_factory):
     assert "hhparser_last_parsing_age_seconds -1" in metrics  # parsing_log пуст
 
 
+async def test_stats_expose_unknown_rate(client, web_factory):
+    await _seed_account(web_factory)
+    now = utc_now_naive()
+    async with web_factory() as session:
+        session.add_all([
+            AccountVacancy(
+                account_id=1, hh_id="ok1", responded=True,
+                response_status="success", response_date=now,
+            ),
+            AccountVacancy(
+                account_id=1, hh_id="unk1", responded=True,
+                response_status="outcome_unknown", response_date=now,
+            ),
+        ])
+        await session.commit()
+
+    stats = client.get("/api/stats").json()
+    assert stats["unknown_rate_today"] == 0.5
+    metrics = client.get("/metrics").text
+    assert "hhparser_outcome_unknown_rate_today 0.5000" in metrics
+
+
+async def test_questionnaires_endpoint_lists_test_required(client, web_factory):
+    await _seed_account(web_factory, account_id=1)
+    now = utc_now_naive()
+    async with web_factory() as session:
+        session.add_all([
+            Account(id=2, tg_username="tester2", resume_id="res2"),
+            Vacancy(hh_id="v1", title="Python", url="https://hh.ru/vacancy/1",
+                    is_actual=True, created_at=now),
+            Vacancy(hh_id="v2", title="Java", url="https://hh.ru/vacancy/2",
+                    is_actual=True, created_at=now),
+            AccountVacancy(
+                account_id=1, hh_id="v1", responded=True,
+                response_status="test_required", response_date=now,
+            ),
+            AccountVacancy(
+                account_id=1, hh_id="v2", responded=True,
+                response_status="success", response_date=now,
+            ),
+        ])
+        await session.commit()
+
+    resp = client.get("/api/questionnaires?account_id=1")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["total"] == 1
+    assert payload["items"][0]["hh_id"] == "v1"
+    assert payload["items"][0]["url"] == "https://hh.ru/vacancy/1"
+    assert payload["items"][0]["account_id"] == 1
+    assert payload["items"][0]["response_date"].endswith("+03:00")
+
+    assert client.get("/api/questionnaires?account_id=2").json() == {
+        "total": 0, "items": [],
+    }
+
+
 async def test_vacancies_api_dates_in_msk(client, web_factory):
     async with web_factory() as session:
         session.add(

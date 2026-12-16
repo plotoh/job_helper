@@ -5,11 +5,11 @@
   * пустая БД                             → `alembic upgrade head` создаёт схему;
   * БД уже под Alembic                    → `alembic upgrade head`;
   * БД, созданная старым `create_all` в   → штамп baseline (0001) + upgrade;
-    снимке схемы 0001 (нет updated_at
-    и индексов 0003);
+    снимке схемы 0001 (нет updated_at,
+    колонок профилей 0005 и индексов 0003);
   * БД, созданная `create_all` актуаль-   → штамп head + upgrade (no-op):
-    ными моделями (есть updated_at
-    и все индексы 0003);
+    ными моделями (есть updated_at,
+    колонки профилей и все индексы 0003);
   * всё остальное (частичная схема)       → RuntimeError, ручная проверка.
 """
 import asyncio
@@ -77,10 +77,12 @@ def classify_schema(
     if not head_missing and managed_present == MANAGED_INDEXES:
         return "head", "схема соответствует актуальным моделям"
 
-    # Схема в снимке 0001: отличительные признаки — нет accounts.updated_at
-    # и ни одного индекса из 0003.
+    # Схема в снимке 0001: отличительные признаки — нет accounts.updated_at,
+    # нет колонок профилей из 0005 и ни одного индекса из 0003.
     baseline_columns = {t: set(c) for t, c in model_columns.items()}
-    baseline_columns["accounts"].discard("updated_at")
+    baseline_columns["accounts"].difference_update(
+        {"updated_at", "profile_version", "profile_fingerprint"}
+    )
     baseline_missing = [
         f"{table}.{column}"
         for table, cols in baseline_columns.items()

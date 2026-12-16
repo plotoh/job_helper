@@ -46,6 +46,20 @@ class AccountRepository:
         await self.session.refresh(acc)
         return acc
 
+    async def update_profile(
+        self,
+        account_id: int,
+        profile_version: str,
+        profile_fingerprint: dict,
+    ) -> Optional[Account]:
+        acc = await self.session.get(Account, account_id)
+        if not acc:
+            return None
+        acc.profile_version = profile_version
+        acc.profile_fingerprint = profile_fingerprint
+        await self.session.commit()
+        return acc
+
     async def delete(self, account_id: int) -> bool:
         acc = await self.session.get(Account, account_id)
         if not acc:

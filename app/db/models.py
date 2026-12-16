@@ -92,6 +92,10 @@ class Account(Base):
     daily_limit_min = Column(Integer, nullable=True)
     daily_limit_max = Column(Integer, nullable=True)
 
+    # --- Замороженный отпечаток persistent-профиля (миграция 0005) ---
+    profile_version = Column(String(64), nullable=True)
+    profile_fingerprint = Column(JSON, nullable=True)
+
 
 class AccountVacancy(Base):
     __tablename__ = 'account_vacancy'

@@ -5,6 +5,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.hh_client.hh_response import (
+    ERROR_CODE_SELECTOR,
+    GUEST_FORM_FALLBACK_MARKERS,
+    GUEST_MARKERS,
+    SUCCESS_SELECTORS,
     AuthUndeterminedError,
     HHResponseService,
     TransientResponseError,
@@ -163,3 +167,123 @@ def test_transient_errors_are_not_permanent(message):
 )
 def test_locator_not_found_is_permanent(message):
     assert is_permanent_response_error(RuntimeError(message)) is True
+
+
+def _visible_locator(mocker, *, visible: bool = True):
+    loc = mocker.Mock()
+    loc.count = AsyncMock(return_value=1)
+    loc.first = mocker.Mock()
+    loc.first.is_visible = AsyncMock(return_value=visible)
+    return loc
+
+
+def _empty_locator(mocker):
+    loc = mocker.Mock()
+    loc.count = AsyncMock(return_value=0)
+    return loc
+
+
+def _page_by_selector(mocker, visible_selectors: set[str]):
+    page = mocker.Mock()
+
+    def locator(sel):
+        if sel in visible_selectors:
+            return _visible_locator(mocker)
+        return _empty_locator(mocker)
+
+    page.locator.side_effect = locator
+    return page
+
+
+async def test_is_logged_in_detects_visible_header_login_button(mocker):
+    service = HHResponseService()
+    selector = 'a[data-qa*="mainmenu_loginButton"]'
+    page = _page_by_selector(mocker, {selector})
+
+    assert await service._is_logged_in(page) is False
+
+
+async def test_is_logged_in_detects_visible_logged_in_marker(mocker):
+    service = HHResponseService()
+    selector = '[data-qa="applicant-header-resumes"]'
+    page = _page_by_selector(mocker, {selector})
+
+    assert await service._is_logged_in(page) is True
+
+
+async def test_is_logged_in_detects_hidden_logged_in_marker_in_dom(mocker):
+    service = HHResponseService()
+    guest_selectors = set(GUEST_MARKERS) | set(GUEST_FORM_FALLBACK_MARKERS)
+    page = mocker.Mock()
+
+    def locator(sel):
+        if sel in guest_selectors:
+            return _empty_locator(mocker)
+        return _visible_locator(mocker, visible=False)
+
+    page.locator.side_effect = locator
+
+    assert await service._is_logged_in(page) is True
+
+
+async def test_is_test_modal_reads_current_error_code(mocker):
+    service = HHResponseService()
+    page = mocker.Mock()
+
+    def locator(sel):
+        if sel == ERROR_CODE_SELECTOR:
+            loc = _visible_locator(mocker)
+            loc.first.get_attribute = AsyncMock(return_value="test-required")
+            return loc
+        return _empty_locator(mocker)
+
+    page.locator.side_effect = locator
+
+    assert await service._is_test_modal(page) is True
+
+
+async def test_success_marker_detects_current_notification(mocker):
+    service = HHResponseService()
+    selector = SUCCESS_SELECTORS[0]
+    page = _page_by_selector(mocker, {selector})
+
+    assert await service._has_success_marker(page) is True
+
+
+async def test_attach_letter_with_test_modal_requires_test(mocker):
+    service = HHResponseService()
+    page = _page_with_button(mocker)
+    mocker.patch.object(service, "_close_overlays", AsyncMock())
+    mocker.patch.object(service, "_safe_click", AsyncMock(return_value=True))
+    mocker.patch.object(service, "_locate_letter_field", AsyncMock(return_value=None))
+    mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=True))
+
+    assert await service._attach_cover_letter(page, "Привет") == ResponseStatus.TEST_REQUIRED
+
+
+async def test_wait_for_submit_outcome_maps_error_code(mocker):
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
+    mocker.patch.object(service, "_has_success_marker", AsyncMock(return_value=False))
+    mocker.patch.object(service, "_is_login_required", AsyncMock(return_value=False))
+    mocker.patch.object(service, "_get_error_code", AsyncMock(return_value="letter-required"))
+    mocker.patch.object(service, "_has_error_notification", AsyncMock(return_value=False))
+
+    assert await service._wait_for_submit_outcome(page) == ResponseStatus.FAILED
+
+
+async def test_wait_for_submit_outcome_detects_success(mocker):
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
+    mocker.patch.object(service, "_has_success_marker", AsyncMock(return_value=True))
+
+    assert await service._wait_for_submit_outcome(page) == ResponseStatus.SUCCESS
+
+
+def test_status_from_error_code():
+    assert HHResponseService._status_from_error_code("test-required") == ResponseStatus.TEST_REQUIRED
+    assert HHResponseService._status_from_error_code("alreadyApplied") == ResponseStatus.ALREADY_RESPONDED
+    assert HHResponseService._status_from_error_code("letter-required") == ResponseStatus.FAILED
+    assert HHResponseService._status_from_error_code(None) is None

@@ -18,7 +18,7 @@ from app.db import (
 )
 from app.db.repositories.search_filter_repo import SearchFilterRepository
 from app.hh_client.detail_parser import HHVacancyDetailParser
-from app.hh_client.list_parser import HHVacancyListParser
+from app.hh_client.list_parser import HHVacancyListParser, ParsingBlockedError
 from app.hh_client.vacancy_filter import VacancyFilter
 from app.scoring.scorer import VacancyScorer
 from app.utils.async_sleep import interruptible_sleep
@@ -50,6 +50,31 @@ class ParsingScheduler:
         self.filter_service = VacancyFilter()
         self.stop_event = asyncio.Event()
         self.scorer = VacancyScorer()
+        # Captcha/429: cooldown с экспоненциальным ростом, сбрасывается успехом.
+        self._block_cooldown_until: datetime | None = None
+        self._block_streak = 0
+
+    def _cooldown_active(self) -> bool:
+        return (
+            self._block_cooldown_until is not None
+            and utc_now_naive() < self._block_cooldown_until
+        )
+
+    def _enter_block_cooldown(self, kind: str) -> int:
+        self._block_streak += 1
+        base = max(1, int(settings.PARSING_BLOCK_BASE_COOLDOWN_SECONDS))
+        cap = max(base, int(settings.PARSING_BLOCK_MAX_COOLDOWN_SECONDS))
+        delay = min(base * (2 ** (self._block_streak - 1)), cap)
+        self._block_cooldown_until = utc_now_naive() + timedelta(seconds=delay)
+        logger.error(
+            "⛔ Парсинг заблокирован (%s): cooldown %s сек (серия %s), до %s UTC",
+            kind, delay, self._block_streak, self._block_cooldown_until,
+        )
+        return delay
+
+    def _reset_block_cooldown(self) -> None:
+        self._block_streak = 0
+        self._block_cooldown_until = None
 
     async def _get_active_search_url(self) -> str:
         """URL активного фильтра, иначе из .env."""
@@ -169,6 +194,12 @@ class ParsingScheduler:
         Принудительный парсинг вне расписания (без создания лога окна).
         """
         logger.info(f"🚀 Принудительный парсинг {pages} страниц")
+        if self._cooldown_active():
+            logger.warning(
+                "⛔ Принудительный парсинг пропущен: cooldown до %s UTC",
+                self._block_cooldown_until,
+            )
+            return
         total_saved = 0
         try:
             search_url = await self._get_active_search_url()
@@ -199,7 +230,11 @@ class ParsingScheduler:
                 total_saved += saved_this_page
                 logger.info(f"Принудительно: страница {page} сохранено {saved_this_page} вакансий")
 
+            self._reset_block_cooldown()
             logger.info(f"✅ Принудительный парсинг завершён, сохранено {total_saved} вакансий")
+        except ParsingBlockedError as e:
+            logger.error(f"⛔ Принудительный парсинг остановлен: {e}")
+            self._enter_block_cooldown(e.kind)
         except Exception as e:
             logger.exception(f"Ошибка при принудительном парсинге: {e}")
 
@@ -274,6 +309,12 @@ class ParsingScheduler:
             raise
 
     async def _run_parsing(self, window_idx: int):
+        if self._cooldown_active():
+            logger.info(
+                "Парсинг окна %s пропущен: cooldown после captcha/429 до %s UTC",
+                window_idx, self._block_cooldown_until,
+            )
+            return
         logger.info(f"Starting parsing for window {window_idx}")
         start_time = msk_now()
         start_time_naive = utc_now_naive()
@@ -365,7 +406,20 @@ class ParsingScheduler:
                 log_entry_db.vacancies_found = total_saved
                 log_entry_db.status = 'success'
                 await session.commit()
+            self._reset_block_cooldown()
             logger.info(f"Window {window_idx} completed. Total saved: {total_saved}")
+
+        except ParsingBlockedError as e:
+            logger.error(f"⛔ Parsing blocked for window {window_idx}: {e}")
+            self._enter_block_cooldown(e.kind)
+            async with AsyncSessionLocal() as session:
+                stmt = select(ParsingLog).where(ParsingLog.id == log_id)
+                result = await session.execute(stmt)
+                log_entry_db = result.scalar_one()
+                log_entry_db.finished_at = utc_now_naive()
+                log_entry_db.status = 'failed'
+                log_entry_db.error = str(e)
+                await session.commit()
 
         except Exception as e:
             logger.exception(f"Parsing failed for window {window_idx}")

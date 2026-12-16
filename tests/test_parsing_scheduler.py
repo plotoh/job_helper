@@ -115,3 +115,51 @@ def test_seconds_until_next_check():
     now = datetime(2026, 1, 1, 10, 0, tzinfo=MSK_TZ)
     # До завтра 00:05 МСК — 14 часов 5 минут.
     assert ParsingScheduler._seconds_until_next_check(now) == 14 * 3600 + 5 * 60
+
+
+def test_block_cooldown_grows_exponentially_and_caps(scheduler, mocker):
+    mocker.patch.object(settings, "PARSING_BLOCK_BASE_COOLDOWN_SECONDS", 60)
+    mocker.patch.object(settings, "PARSING_BLOCK_MAX_COOLDOWN_SECONDS", 150)
+
+    assert scheduler._enter_block_cooldown("captcha") == 60
+    assert scheduler._enter_block_cooldown("captcha") == 120
+    assert scheduler._enter_block_cooldown("rate_limit") == 150
+    assert scheduler._cooldown_active() is True
+
+    scheduler._reset_block_cooldown()
+    assert scheduler._cooldown_active() is False
+    assert scheduler._enter_block_cooldown("captcha") == 60
+
+
+async def test_run_parsing_skips_during_cooldown(scheduler, mocker):
+    from datetime import timedelta
+
+    from app.utils.time_utils import utc_now_naive
+
+    scheduler._block_cooldown_until = utc_now_naive() + timedelta(hours=1)
+    mocker.patch(
+        "app.scheduler.parsing_scheduler.AsyncSessionLocal",
+        side_effect=AssertionError("DB не должен трогаться во время cooldown"),
+    )
+    fetch = mocker.patch.object(scheduler.list_parser, "fetch_ids", AsyncMock())
+
+    await scheduler._run_parsing(0)
+
+    fetch.assert_not_awaited()
+
+
+async def test_force_parse_skips_during_cooldown(scheduler, mocker):
+    from datetime import timedelta
+
+    from app.utils.time_utils import utc_now_naive
+
+    scheduler._block_cooldown_until = utc_now_naive() + timedelta(hours=1)
+    fetch = mocker.patch.object(scheduler.list_parser, "fetch_ids", AsyncMock())
+    mocker.patch(
+        "app.scheduler.parsing_scheduler.AsyncSessionLocal",
+        side_effect=AssertionError("DB не должен трогаться во время cooldown"),
+    )
+
+    await scheduler.force_parse(pages=1)
+
+    fetch.assert_not_awaited()

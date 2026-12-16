@@ -319,6 +319,33 @@ def test_created_at_default_is_utc_even_in_moscow_session(alembic_cfg):
     ))
     assert abs(float(hours)) < 0.1, f"created_at не UTC: сдвиг {hours} ч"
 
+def test_0005_adds_profile_columns_and_preserves_accounts(alembic_cfg):
+    """Миграция 0005 добавляет колонки профиля, не теряя существующие аккаунты."""
+    asyncio.run(_reset_schema())
+    command.upgrade(alembic_cfg, "0004_utc_defaults")
+    asyncio.run(_execute(
+        "INSERT INTO accounts (id, tg_username, resume_id) "
+        "VALUES (42, 'user42', 'resume42')"
+    ))
+
+    command.upgrade(alembic_cfg, "head")
+
+    cols = asyncio.run(_scalar(
+        "SELECT count(*) FROM information_schema.columns "
+        "WHERE table_name = 'accounts' "
+        "AND column_name IN ('profile_version', 'profile_fingerprint')"
+    ))
+    assert int(cols) == 2
+    row = asyncio.run(_scalar(
+        "SELECT resume_id FROM accounts WHERE id = 42"
+    ))
+    assert row == "resume42"
+    assert asyncio.run(_scalar(
+        "SELECT profile_version IS NULL AND profile_fingerprint IS NULL "
+        "FROM accounts WHERE id = 42"
+    )) is True
+
+
 def test_0004_backfills_legacy_null_counters(alembic_cfg):
     """Строка, вставленная в обход ORM с NULL-счётчиками, чинится миграцией."""
     asyncio.run(_reset_schema())

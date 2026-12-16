@@ -71,12 +71,16 @@ def setup_account_logger(account_id: int) -> logging.Logger:
 
 class AccountWorker:
     def __init__(self, account: Account, browser_context, template: str,
-                 browser_manager=None, cookie_file: Optional[Path | str] = None):
+                 browser_manager=None, cookie_file: Optional[Path | str] = None,
+                 profile_key: Optional[str] = None,
+                 profile_fingerprint=None):
         self.account = account
         self.account_id = account.id
         self.resume_id = account.resume_id
         self.context = browser_context
         self.browser_manager = browser_manager
+        self.profile_key = profile_key
+        self.profile_fingerprint = profile_fingerprint
         self.cookie_file = (
             Path(cookie_file)
             if cookie_file
@@ -176,6 +180,8 @@ class AccountWorker:
             self.context = await self.browser_manager.create_context(
                 cookies_source=str(self.cookie_file),
                 proxy=proxy,
+                profile_key=self.profile_key,
+                fingerprint=self.profile_fingerprint,
             )
             self.log.info("♻️ Browser context пересоздан")
             return True
@@ -423,13 +429,19 @@ class AccountWorker:
 
     async def _handle_transient_failure(
         self, v_id: str, v_title: str, v_url: str, *, error_type: str, details: str
-    ) -> None:
-        """Транзиентный сбой отклика: pending (retry), после лимита — failed."""
+    ) -> bool:
+        """Транзиентный сбой отклика: pending (retry), после лимита — failed.
+
+        Возвращает True, если лимит попыток по этой вакансии исчерпан.
+        Для auth_unknown вакансия НИКОГДА не переводится в терминальный
+        failed: это проблема авторизации аккаунта, а не вакансии.
+        """
         # auth_unknown — не сбой среды, а неопределённая авторизация: хватит
         # одного повтора, чтобы не жечь вакансию вслепую (см. _do_response).
         max_attempts = (
             2 if error_type == "auth_unknown" else settings.MAX_RESPONSE_ATTEMPTS
         )
+        exhausted = False
         async with AsyncSessionLocal() as s2:
             error_repo = ResponseErrorRepository(s2)
             attempts = await error_repo.count_for_vacancy(
@@ -439,12 +451,17 @@ class AccountWorker:
                 self.account_id, v_id, details,
                 error_type=error_type, commit=False,
             )
-            # pending → reclaim через PENDING_TTL_MINUTES;
-            # после лимита — терминальный failed,
-            # чтобы «отравленная» вакансия не крутилась бесконечно.
-            if attempts + 1 < max_attempts:
+            exhausted = attempts + 1 >= max_attempts
+            if error_type == "auth_unknown":
+                # Оставляем pending: после TTL вакансию можно будет взять
+                # снова, когда аккаунт вернётся после проверки cookies.
+                retry_status = PENDING_STATUS
+            elif not exhausted:
+                # pending → reclaim через PENDING_TTL_MINUTES;
                 retry_status = PENDING_STATUS
             else:
+                # после лимита — терминальный failed,
+                # чтобы «отравленная» вакансия не крутилась бесконечно.
                 retry_status = ResponseStatus.FAILED.value
             await VacancyRepository(s2).mark_responded(
                 self.account_id, v_id, status=retry_status, commit=False
@@ -455,6 +472,7 @@ class AccountWorker:
             f"статус {retry_status}"
         )
         await self._log_response(v_id, v_title, v_url, retry_status, details)
+        return exhausted
 
     async def _stop_for_auth_review(self) -> None:
         """Серия неопределённых авторизаций: остановить отклики до проверки cookies.
@@ -595,14 +613,15 @@ class AccountWorker:
             self.log.warning(
                 f"🔁 transient failure на {v_id}: {result.details}"
             )
-            await self._handle_transient_failure(
+            exhausted = await self._handle_transient_failure(
                 v_id, v_title, v_url,
                 error_type=error_type,
                 details=result.details,
             )
             if error_type == 'auth_unknown':
                 self.auth_failures += 1
-                if self.auth_failures >= 3:
+                if exhausted or self.auth_failures >= 3:
+                    # Вакансия осталась pending (не failed) — не теряем её.
                     await self._stop_for_auth_review()
             return
 

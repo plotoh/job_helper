@@ -8,6 +8,8 @@
     ALERT_MAX_PARSING_AGE_HOURS=6
     ALERT_AUTH_STREAK=3
     ALERT_ZERO_RESPONSES_BY_HOUR=12
+    ALERT_UNKNOWN_RATE=0.25
+    ALERT_UNKNOWN_MIN_TOTAL=5
 
 Запуск:
     python -m scripts.check_alerts
@@ -29,6 +31,8 @@ from app.utils.time_utils import msk_day_start_utc_naive, msk_now, utc_now_naive
 MAX_PARSING_AGE_HOURS = float(os.environ.get("ALERT_MAX_PARSING_AGE_HOURS", "6"))
 AUTH_STREAK = int(os.environ.get("ALERT_AUTH_STREAK", "3"))
 ZERO_BY_HOUR = int(os.environ.get("ALERT_ZERO_RESPONSES_BY_HOUR", "12"))
+UNKNOWN_RATE = float(os.environ.get("ALERT_UNKNOWN_RATE", "0.25"))
+UNKNOWN_MIN_TOTAL = int(os.environ.get("ALERT_UNKNOWN_MIN_TOTAL", "5"))
 
 
 async def _collect() -> tuple[list[dict], dict]:
@@ -40,7 +44,7 @@ async def _collect() -> tuple[list[dict], dict]:
     async with AsyncSessionLocal() as session:
         last_parsing = await db_stats.last_parsing_at(session)
 
-        responses_success, _unknown = await db_stats.responses_today(
+        responses_success, responses_unknown = await db_stats.responses_today(
             session, start_of_day
         )
 
@@ -89,11 +93,25 @@ async def _collect() -> tuple[list[dict], dict]:
             ),
         })
 
+    unknown_total = responses_success + responses_unknown
+    unknown_ratio = db_stats.unknown_rate(responses_success, responses_unknown)
+    if unknown_total >= UNKNOWN_MIN_TOTAL and unknown_ratio >= UNKNOWN_RATE:
+        alerts.append({
+            "code": "outcome_unknown_rate",
+            "message": (
+                f"Доля outcome_unknown {unknown_ratio:.0%} "
+                f"({responses_unknown}/{unknown_total}) при пороге "
+                f"{UNKNOWN_RATE:.0%} — проверьте авторизацию/селекторы"
+            ),
+        })
+
     metrics = {
         "last_parsing_age_seconds": (
             round(parsing_age, 1) if parsing_age is not None else None
         ),
         "responses_today_success": responses_success,
+        "responses_today_unknown": responses_unknown,
+        "responses_today_unknown_rate": round(unknown_ratio, 4),
         "response_errors_last_hour": errors_last_hour,
         "recent_error_types": list(recent_types),
     }

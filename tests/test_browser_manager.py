@@ -1,6 +1,11 @@
 from unittest.mock import AsyncMock, patch
 
-from app.hh_client.browser_manager import BrowserManager
+from app.hh_client.browser_manager import (
+    DEFAULT_LOCALE,
+    DEFAULT_USER_AGENT,
+    DEFAULT_VIEWPORT,
+    BrowserManager,
+)
 
 
 async def test_browser_manager_start_stop():
@@ -45,8 +50,54 @@ async def test_create_context():
             with patch('app.hh_client.browser_manager.load_cookies_full', return_value=cookies):
                 context = await manager.create_context(cookies)
             assert context is mock_context
-            mock_browser.new_context.assert_awaited_once_with()  # теперь без прокси
+            mock_browser.new_context.assert_awaited_once_with(
+                viewport=DEFAULT_VIEWPORT,
+                locale=DEFAULT_LOCALE,
+                user_agent=DEFAULT_USER_AGENT,
+                extra_http_headers={"Accept-Language": "ru-RU,ru;q=0.9"},
+            )
             mock_context.add_cookies.assert_awaited_once_with(cookies)
+
+
+async def _started_manager(mocker):
+    manager = BrowserManager()
+    manager.browser = mocker.AsyncMock()
+    manager.browser.new_context.return_value = mocker.MagicMock()
+    return manager
+
+
+async def test_create_context_explicit_empty_proxy_disables_global(mocker):
+    manager = await _started_manager(mocker)
+    mocker.patch("app.hh_client.browser_manager.settings.PROXY_SERVER", "http://global:8080")
+
+    await manager.create_context(proxy={})
+
+    kwargs = manager.browser.new_context.await_args.kwargs
+    assert "proxy" not in kwargs
+
+
+async def test_create_context_passes_explicit_proxy(mocker):
+    manager = await _started_manager(mocker)
+    proxy = {"server": "http://acc:8080", "username": "u", "password": "p"}
+
+    await manager.create_context(proxy=proxy)
+
+    kwargs = manager.browser.new_context.await_args.kwargs
+    assert kwargs["proxy"] == proxy
+
+
+async def test_create_context_global_proxy_normalized_with_auth(mocker):
+    manager = await _started_manager(mocker)
+    mocker.patch("app.hh_client.browser_manager.settings.PROXY_SERVER", "proxy.example:8443")
+    mocker.patch("app.hh_client.browser_manager.settings.PROXY_USERNAME", "gu")
+    mocker.patch("app.hh_client.browser_manager.settings.PROXY_PASSWORD", "gp")
+
+    await manager.create_context(proxy=None)
+
+    kwargs = manager.browser.new_context.await_args.kwargs
+    assert kwargs["proxy"] == {
+        "server": "http://proxy.example:8443", "username": "gu", "password": "gp",
+    }
 
 
 async def test_close_context_removes_from_list():

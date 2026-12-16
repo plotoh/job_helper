@@ -29,6 +29,9 @@ backup_*.sql
 # Logs
 *.log
 
+# Persistent-профили Chromium (cookies/localStorage — не коммитить)
+profiles/
+
 # Coverage
 .coverage
 htmlcov/
