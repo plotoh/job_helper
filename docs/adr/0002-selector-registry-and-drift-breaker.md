@@ -45,7 +45,7 @@
 
 - Санитизированные HTML-снимки реальных состояний hh в `tests/fixtures/hh/`: список (обычный/пустой/captcha), детальная, кнопка отклика, поле письма, успех, уже откликались, тест-модалка, ошибка, архивированная, гость.
 - Прогон детекторов и парсеров в pytest через реальный Chromium (`page.set_content`).
-- `.github/workflows/ci.yml`: ruff + mypy + pytest с сервисом PostgreSQL (`HH_TEST_PG_URL`), шаг `playwright install --with-deps chromium`, артефакты дампов при падении. Cookies и секреты в CI не нужны — только санитизированные фикстуры и тестовая БД. На первом этапе mypy — advisory (`continue-on-error`), блокирующие — ruff и pytest.
+- `.github/workflows/ci.yml`: ruff + mypy + pytest с сервисом PostgreSQL (`HH_TEST_PG_URL`), шаг `playwright install --with-deps chromium`, артефакты дампов при падении. Cookies и секреты в CI не нужны — только санитизированные фикстуры и тестовая БД. Все проверки блокирующие: mypy переведён из advisory в блокирующий режим по явному решению пользователя.
 - `scripts/check_selectors.py` — read-only диагностика по живой вёрстке с JSON-отчётом; `docs/RUNBOOK_SELECTORS.md` — порядок проверки и обновления селекторов.
 - Cookies из `cookies/` разрешено использовать только для read-only заходов на hh.ru; нажатие «Откликнуться» и отправка откликов в тестах/диагностике запрещены. Cookies и персональные данные в репозиторий не попадают, фикстуры санитизируются.
 
