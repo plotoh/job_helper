@@ -5,6 +5,20 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.db.models import Base
 
+
+@pytest.fixture
+async def browser():
+    """Запустить Chromium для теста (в том же event loop, что и тест)."""
+    from playwright.async_api import async_playwright
+
+    pw = await async_playwright().start()
+    browser = await pw.chromium.launch(headless=True)
+    try:
+        yield browser
+    finally:
+        await browser.close()
+        await pw.stop()
+
 # По умолчанию — SQLite в памяти. Тесты с маркером `pg` требуют PostgreSQL:
 #   $env:HH_TEST_PG_URL="postgresql+asyncpg://user:pass@localhost:5432/hhparser_test"
 TEST_DATABASE_URL = os.environ.get(
