@@ -6,8 +6,7 @@ on:
 
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:17
@@ -44,6 +43,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Install Playwright Chromium
+        run: |
+          playwright install --with-deps chromium
+
       - name: Ruff
         run: ruff check .
 
@@ -54,4 +57,13 @@ jobs:
         run: alembic upgrade head
 
       - name: Pytest (SQLite + PostgreSQL)
-        run: pytest -q
+        run: pytest -q --tb=short
+
+      - name: Upload debug dumps on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-dumps
+          path: logs/debug/
+          if-no-files-found: ignore
+          retention-days: 7

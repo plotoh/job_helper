@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Вход — hh.ru</title>
+</head>
+<body>
+    <div class="vacancy-page">
+        <header>
+            <a data-qa="mainmenu_loginButton" href="/account/login" class="login-link">
+                Войти
+            </a>
+        </header>
+
+        <main>
+            <form data-qa="auth-form" class="login-form">
+                <h2>Вход в аккаунт</h2>
+                <input data-qa="applicant-login-input-email" type="email" placeholder="Email" name="email">
+                <button data-qa="expand-login-by-password" type="button">Войти по паролю</button>
+                <input data-qa="login" type="password" placeholder="Пароль" name="password">
+                <button type="submit">Войти</button>
+            </form>
+        </main>
+    </div>
+</body>
+</html>
