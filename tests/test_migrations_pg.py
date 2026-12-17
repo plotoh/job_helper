@@ -346,6 +346,31 @@ def test_0005_adds_profile_columns_and_preserves_accounts(alembic_cfg):
     )) is True
 
 
+def test_0006_adds_parsing_log_drift_columns_without_data_loss(alembic_cfg):
+    """Миграция 0006 добавляет nullable error_type/selector, сохраняя логи."""
+    asyncio.run(_reset_schema())
+    command.upgrade(alembic_cfg, "0005_browser_profiles")
+    asyncio.run(_execute(
+        "INSERT INTO parsing_log (window_index, started_at, status, error) "
+        "VALUES (0, now(), 'failed', 'legacy error')"
+    ))
+
+    command.upgrade(alembic_cfg, "head")
+
+    cols = asyncio.run(_scalar(
+        "SELECT count(*) FROM information_schema.columns "
+        "WHERE table_name = 'parsing_log' "
+        "AND column_name IN ('error_type', 'selector') "
+        "AND is_nullable = 'YES'"
+    ))
+    assert int(cols) == 2
+    row = asyncio.run(_scalar(
+        "SELECT error || '|' || coalesce(error_type, '') || '|' "
+        "|| coalesce(selector, '') FROM parsing_log LIMIT 1"
+    ))
+    assert row == "legacy error||"
+
+
 def test_0004_backfills_legacy_null_counters(alembic_cfg):
     """Строка, вставленная в обход ORM с NULL-счётчиками, чинится миграцией."""
     asyncio.run(_reset_schema())

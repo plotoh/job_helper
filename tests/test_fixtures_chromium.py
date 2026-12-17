@@ -5,10 +5,18 @@ from pathlib import Path
 
 import pytest
 
+from app.config import settings
+from app.hh_client import detail_parser as detail_parser_module
+from app.hh_client import list_parser as list_parser_module
 from app.hh_client.debug_dump import dump_page_debug
 from app.hh_client.detail_parser import HHVacancyDetailParser
 from app.hh_client.hh_response import HHResponseService
-from app.hh_client.list_parser import HHVacancyListParser, ParsingBlockedError
+from app.hh_client.layout_drift import OPTIONAL_DETAIL_FIELDS, LayoutDriftError
+from app.hh_client.list_parser import (
+    CARD_SELECTOR,
+    HHVacancyListParser,
+    ParsingBlockedError,
+)
 from app.hh_client.response_states import (
     detect_post_click_state,
     detect_pre_response_state,
@@ -22,6 +30,7 @@ from app.hh_client.response_states import (
     probe_auth_state,
 )
 from app.hh_client.response_status import ResponseStatus
+from app.hh_client.selectors.detail import TITLE_SELECTORS
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "hh"
 
@@ -146,6 +155,27 @@ async def test_list_parser_captcha_raises(browser):
         assert exc_info.value.kind == "captcha"
 
 
+@pytest.mark.asyncio
+async def test_list_parser_unknown_state_raises_layout_drift(
+    browser, monkeypatch, tmp_path
+):
+    """Неизвестное состояние списка → layout_drift, дамп и алерт в логе."""
+    monkeypatch.setattr(list_parser_module, "LIST_READY_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    async with FixtureContext(browser, "list_unknown") as context:
+        parser = HHVacancyListParser()
+        with pytest.raises(LayoutDriftError) as exc_info:
+            await parser.fetch_ids(
+                "https://hh.ru/search/vacancy?text=python", 3, context
+            )
+
+        assert exc_info.value.error_type == "layout_drift"
+        assert exc_info.value.selector == CARD_SELECTOR
+
+    dumps = list((tmp_path / "debug").glob("*_list_unknown_p3.html"))
+    assert dumps, "дамп неизвестного состояния списка не сохранён"
+
+
 # === DETAIL PARSER TESTS ===
 
 @pytest.mark.asyncio
@@ -182,6 +212,45 @@ async def test_detail_parser_archived_vacancy(browser):
             "work_format": None,
             "skills": [],
             "description": None,
+        }
+        assert parser.missing_field_counts == {}
+
+
+@pytest.mark.asyncio
+async def test_detail_parser_missing_mandatory_raises_layout_drift(
+    browser, monkeypatch, tmp_path
+):
+    """Детальная без заголовка/архива → layout_drift и дамп страницы."""
+    monkeypatch.setattr(detail_parser_module, "READY_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    async with FixtureContext(browser, "detail_no_mandatory") as context:
+        parser = HHVacancyDetailParser()
+        with pytest.raises(LayoutDriftError) as exc_info:
+            await parser.parse("https://hh.ru/vacancy/100001", context)
+
+        assert exc_info.value.error_type == "layout_drift"
+        assert exc_info.value.selector == TITLE_SELECTORS[0]
+
+    dumps = list((tmp_path / "debug").glob("*_detail_fail_100001.html"))
+    assert dumps, "дамп детальной страницы с layout_drift не сохранён"
+
+
+@pytest.mark.asyncio
+async def test_detail_parser_missing_optional_fields_counted(browser):
+    """Отсутствие необязательных полей — не ошибка, но счётчик по каждому."""
+    async with FixtureContext(browser, "detail_missing_optional") as context:
+        parser = HHVacancyDetailParser()
+        details = await parser.parse("https://hh.ru/vacancy/100001", context)
+
+        assert details == {
+            "salary": None,
+            "experience": None,
+            "work_format": None,
+            "skills": [],
+            "description": None,
+        }
+        assert parser.missing_field_counts == {
+            field: 1 for field in OPTIONAL_DETAIL_FIELDS
         }
 
 

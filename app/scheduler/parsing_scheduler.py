@@ -18,6 +18,7 @@ from app.db import (
 )
 from app.db.repositories.search_filter_repo import SearchFilterRepository
 from app.hh_client.detail_parser import HHVacancyDetailParser
+from app.hh_client.layout_drift import LayoutDriftError
 from app.hh_client.list_parser import HHVacancyListParser, ParsingBlockedError
 from app.hh_client.vacancy_filter import VacancyFilter
 from app.scoring.scorer import VacancyScorer
@@ -155,13 +156,30 @@ class ParsingScheduler:
                         f"Vacancy {vac['id']} (\"{vac['title']}\") "
                         f"score: {vacancy_data['score']}, level: {vacancy_data['level']}"
                     )
-                    return vacancy_data
+                    return "ok", vacancy_data
+                except LayoutDriftError as e:
+                    logger.error(
+                        f"🚨 layout_drift при парсинге {vac['id']} ({vac['url']}): {e}",
+                        exc_info=True,
+                    )
+                    return "layout_drift", e
                 except Exception as e:
                     logger.error(f"❌ Ошибка парсинга {vac['id']}: {e}", exc_info=True)
-                    return None
+                    return "error", e
 
         results = await asyncio.gather(*[parse_one(v) for v in to_parse])
-        return [r for r in results if r is not None]
+        successful = [payload for kind, payload in results if kind == "ok"]
+        failures = [(kind, payload) for kind, payload in results if kind != "ok"]
+        if not successful and failures:
+            # Все вакансии страницы упали: не даём планировщику считать
+            # страницу успешно обработанной и двигать прогресс.
+            drift_errors = [
+                payload for kind, payload in failures if kind == "layout_drift"
+            ]
+            if drift_errors:
+                raise drift_errors[0]
+            raise failures[0][1]
+        return successful
 
     async def _save_vacancies(self, successful: list) -> int:
         saved_this_page = 0
@@ -177,6 +195,35 @@ class ParsingScheduler:
     async def _update_progress(self, search_url: str, page: int) -> None:
         async with AsyncSessionLocal() as session:
             await ParsingProgressRepository(session).update_last_page(search_url, page)
+
+    async def _mark_parsing_failed(
+        self,
+        log_id: int,
+        *,
+        error: str,
+        error_type: str | None = None,
+        selector: str | None = None,
+    ) -> None:
+        async with AsyncSessionLocal() as session:
+            stmt = select(ParsingLog).where(ParsingLog.id == log_id)
+            result = await session.execute(stmt)
+            log_entry_db = result.scalar_one()
+            log_entry_db.finished_at = utc_now_naive()
+            log_entry_db.status = 'failed'
+            log_entry_db.error = error
+            log_entry_db.error_type = error_type
+            log_entry_db.selector = selector
+            await session.commit()
+
+    async def _mark_parsing_success(self, log_id: int, total_saved: int) -> None:
+        async with AsyncSessionLocal() as session:
+            stmt = select(ParsingLog).where(ParsingLog.id == log_id)
+            result = await session.execute(stmt)
+            log_entry_db = result.scalar_one()
+            log_entry_db.finished_at = utc_now_naive()
+            log_entry_db.vacancies_found = total_saved
+            log_entry_db.status = 'success'
+            await session.commit()
 
     @staticmethod
     def _seconds_until_next_check(now: datetime) -> float:
@@ -225,6 +272,12 @@ class ParsingScheduler:
                     continue
 
                 successful = await self._parse_details(to_parse)
+                if not successful:
+                    logger.warning(
+                        f"Принудительно: страница {page} — все вакансии не разобраны, "
+                        "прогресс не сдвигается"
+                    )
+                    continue
                 saved_this_page = await self._save_vacancies(successful)
                 await self._update_progress(search_url, page)
                 total_saved += saved_this_page
@@ -232,6 +285,13 @@ class ParsingScheduler:
 
             self._reset_block_cooldown()
             logger.info(f"✅ Принудительный парсинг завершён, сохранено {total_saved} вакансий")
+        except LayoutDriftError as e:
+            logger.error(
+                "🚨 ALERT layout_drift: принудительный парсинг остановлен: %s "
+                "(selector=%s)",
+                e,
+                e.selector,
+            )
         except ParsingBlockedError as e:
             logger.error(f"⛔ Принудительный парсинг остановлен: {e}")
             self._enter_block_cooldown(e.kind)
@@ -390,6 +450,12 @@ class ParsingScheduler:
                     continue
 
                 successful = await self._parse_details(to_parse)
+                if not successful:
+                    logger.warning(
+                        f"Page {next_page}: все вакансии упали при парсинге деталей — "
+                        "прогресс страницы не сдвигается"
+                    )
+                    continue
                 saved_this_page = await self._save_vacancies(successful)
                 logger.info(f"Page {next_page}: saved {saved_this_page} new vacancies")
                 total_saved += saved_this_page
@@ -398,39 +464,40 @@ class ParsingScheduler:
                 pages_processed += 1
 
             # Обновляем лог
-            async with AsyncSessionLocal() as session:
-                stmt = select(ParsingLog).where(ParsingLog.id == log_id)
-                result = await session.execute(stmt)
-                log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = utc_now_naive()
-                log_entry_db.vacancies_found = total_saved
-                log_entry_db.status = 'success'
-                await session.commit()
+            await self._mark_parsing_success(log_id, total_saved)
             self._reset_block_cooldown()
             logger.info(f"Window {window_idx} completed. Total saved: {total_saved}")
+
+        except LayoutDriftError as e:
+            logger.error(
+                "🚨 ALERT layout_drift: окно %s остановлено: %s (selector=%s)",
+                window_idx,
+                e,
+                e.selector,
+            )
+            await self._mark_parsing_failed(
+                log_id,
+                error=str(e),
+                error_type=e.error_type,
+                selector=e.selector,
+            )
 
         except ParsingBlockedError as e:
             logger.error(f"⛔ Parsing blocked for window {window_idx}: {e}")
             self._enter_block_cooldown(e.kind)
-            async with AsyncSessionLocal() as session:
-                stmt = select(ParsingLog).where(ParsingLog.id == log_id)
-                result = await session.execute(stmt)
-                log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = utc_now_naive()
-                log_entry_db.status = 'failed'
-                log_entry_db.error = str(e)
-                await session.commit()
+            await self._mark_parsing_failed(
+                log_id,
+                error=str(e),
+                error_type=e.kind,
+            )
 
         except Exception as e:
             logger.exception(f"Parsing failed for window {window_idx}")
-            async with AsyncSessionLocal() as session:
-                stmt = select(ParsingLog).where(ParsingLog.id == log_id)
-                result = await session.execute(stmt)
-                log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = utc_now_naive()
-                log_entry_db.status = 'failed'
-                log_entry_db.error = str(e)
-                await session.commit()
+            await self._mark_parsing_failed(
+                log_id,
+                error=str(e),
+                error_type="exception",
+            )
 
     async def stop(self):
         self.stop_event.set()

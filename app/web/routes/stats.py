@@ -11,11 +11,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import stats as db_stats
 from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
+from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
 from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
 from app.web.deps import get_session
 
 router = APIRouter()
+
+
+def _prom_label_escape(value: str) -> str:
+    """Экранирование значения label для текстового формата Prometheus."""
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
 @router.get("/api/stats")
@@ -30,6 +36,14 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         session, start_of_day
     )
     errors_today_total = await db_stats.errors_since(session, start_of_day)
+    parsing_failures_today = await db_stats.parsing_failures_since(
+        session, start_of_day
+    )
+    parsing_layout_drift_today = sum(
+        count
+        for error_type, _selector, count in parsing_failures_today
+        if error_type == LAYOUT_DRIFT_ERROR_TYPE
+    )
 
     states, response_counts, error_counts = await db_stats.accounts_daily_breakdown(
         session, today, start_of_day
@@ -72,6 +86,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
             db_stats.unknown_rate(responses_success, responses_unknown), 4
         ),
         "errors_today": errors_today_total,
+        "parsing_layout_drift_today": parsing_layout_drift_today,
         "accounts": accounts_data,
     }
 
@@ -137,6 +152,14 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         max(0.0, (now - last_parsing).total_seconds())
         if last_parsing else -1.0
     )
+    parsing_failures_today = await db_stats.parsing_failures_since(
+        session, start_of_day
+    )
+    parsing_layout_drift_today = sum(
+        count
+        for error_type, _selector, count in parsing_failures_today
+        if error_type == LAYOUT_DRIFT_ERROR_TYPE
+    )
 
     lines = [
         "# HELP hhparser_accounts_total Количество аккаунтов",
@@ -156,5 +179,15 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         f"hhparser_auth_errors_last_hour {auth_errors_last_hour}",
         "# TYPE hhparser_last_parsing_age_seconds gauge",
         f"hhparser_last_parsing_age_seconds {parsing_age:.0f}",
+        "# TYPE hhparser_parsing_layout_drift_today gauge",
+        f"hhparser_parsing_layout_drift_today {parsing_layout_drift_today}",
+        "# TYPE hhparser_parsing_failures_today gauge",
+        *[
+            "hhparser_parsing_failures_today{"
+            f'error_type="{_prom_label_escape(error_type or "")}",'
+            f'selector="{_prom_label_escape(selector or "")}"'
+            f"}} {count}"
+            for error_type, selector, count in parsing_failures_today
+        ],
     ]
     return PlainTextResponse("\n".join(lines) + "\n")

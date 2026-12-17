@@ -14,6 +14,7 @@ from app.db.models import (
     AccountDailyState,
     AccountVacancy,
     Base,
+    ParsingLog,
     ResponseError,
     Vacancy,
 )
@@ -168,6 +169,50 @@ async def test_stats_and_metrics(client, web_factory):
     assert 'hhparser_responses_today{outcome="unknown"} 1' in metrics
     assert "hhparser_auth_errors_last_hour 1" in metrics
     assert "hhparser_last_parsing_age_seconds -1" in metrics  # parsing_log пуст
+
+
+async def test_stats_and_metrics_expose_parsing_layout_drift(client, web_factory):
+    await _seed_account(web_factory)
+    now = utc_now_naive()
+    selector = '[data-qa="vacancy-serp__vacancy"]'
+    async with web_factory() as session:
+        session.add_all([
+            ParsingLog(
+                window_index=0,
+                started_at=now,
+                finished_at=now,
+                status="failed",
+                error="layout_drift: неизвестное состояние списка",
+                error_type="layout_drift",
+                selector=selector,
+            ),
+            ParsingLog(
+                window_index=1,
+                started_at=now,
+                finished_at=now,
+                status="failed",
+                error="boom",
+                error_type="exception",
+            ),
+        ])
+        await session.commit()
+
+    stats = client.get("/api/stats").json()
+    assert stats["parsing_layout_drift_today"] == 1
+
+    metrics = client.get("/metrics").text
+    assert "hhparser_parsing_layout_drift_today 1" in metrics
+    escaped_selector = selector.replace('"', '\\"')
+    assert (
+        "hhparser_parsing_failures_today{"
+        f'error_type="layout_drift",selector="{escaped_selector}"'
+        "} 1"
+    ) in metrics
+    assert (
+        "hhparser_parsing_failures_today{"
+        'error_type="exception",selector=""'
+        "} 1"
+    ) in metrics
 
 
 async def test_stats_expose_unknown_rate(client, web_factory):

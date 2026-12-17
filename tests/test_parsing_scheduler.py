@@ -1,12 +1,20 @@
 # tests/test_parsing_scheduler.py
 """Smoke-тесты парсинга: ранний выход и отсутствие побочных эффектов."""
+import logging
+from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
+from app.db.models import Base, ParsingLog, ParsingProgress, Vacancy
+from app.hh_client.layout_drift import LayoutDriftError
+from app.hh_client.list_parser import CARD_SELECTOR
+from app.hh_client.selectors.detail import TITLE_SELECTORS
 from app.scheduler.parsing_scheduler import ParsingScheduler
-from app.utils.time_utils import MSK_TZ
+from app.utils.time_utils import MSK_TZ, utc_now_naive
 
 
 class _FakeSession:
@@ -23,6 +31,34 @@ class _FakeSession:
 @pytest.fixture
 def scheduler(mock_browser_context):
     return ParsingScheduler(mock_browser_context)
+
+
+class _DBContext:
+    def __init__(self, factory):
+        self.factory = factory
+        self.session = None
+
+    async def __aenter__(self):
+        self.session = self.factory()
+        return self.session
+
+    async def __aexit__(self, *exc_info):
+        await self.session.close()
+        return False
+
+
+@pytest.fixture
+async def scheduler_db(mocker, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'scheduler.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    mocker.patch(
+        "app.scheduler.parsing_scheduler.AsyncSessionLocal",
+        side_effect=lambda: _DBContext(factory),
+    )
+    yield factory
+    await engine.dispose()
 
 
 async def test_daily_limit_stops_before_fetch(scheduler, mocker):
@@ -163,3 +199,236 @@ async def test_force_parse_skips_during_cooldown(scheduler, mocker):
     await scheduler.force_parse(pages=1)
 
     fetch.assert_not_awaited()
+
+
+async def test_parse_details_raises_when_all_failed_with_layout_drift(
+    scheduler, mocker
+):
+    drift = LayoutDriftError(TITLE_SELECTORS[0], "нет заголовка/архива")
+    scheduler.detail_parser.parse = AsyncMock(side_effect=drift)
+    to_parse = [
+        {
+            "id": "1",
+            "title": "Python Developer",
+            "url": "https://hh.ru/vacancy/1",
+            "category": "regular",
+        }
+    ]
+
+    with pytest.raises(LayoutDriftError) as exc_info:
+        await scheduler._parse_details(to_parse)
+
+    assert exc_info.value is drift
+
+
+async def test_parse_details_raises_when_all_failed_with_exception(
+    scheduler, mocker
+):
+    scheduler.detail_parser.parse = AsyncMock(side_effect=RuntimeError("boom"))
+    to_parse = [
+        {
+            "id": "1",
+            "title": "Python Developer",
+            "url": "https://hh.ru/vacancy/1",
+            "category": "regular",
+        }
+    ]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await scheduler._parse_details(to_parse)
+
+
+async def test_run_parsing_list_layout_drift_marks_failed_and_keeps_state(
+    scheduler, scheduler_db, mocker, caplog
+):
+    caplog.set_level(logging.ERROR, logger="app.scheduler.parsing_scheduler")
+    mocker.patch.object(settings, "PAGES_PER_WINDOW", 1)
+    search_url = settings.HH_SEARCH_URL
+    async with scheduler_db() as session:
+        session.add(ParsingProgress(search_url=search_url, last_page=3))
+        await session.commit()
+
+    mocker.patch.object(
+        scheduler.list_parser,
+        "fetch_ids",
+        AsyncMock(
+            side_effect=LayoutDriftError(CARD_SELECTOR, "неизвестное состояние списка")
+        ),
+    )
+    past = utc_now_naive() - timedelta(minutes=5)
+    scheduler._block_streak = 2
+    scheduler._block_cooldown_until = past
+
+    await scheduler._run_parsing(0)
+
+    async with scheduler_db() as session:
+        log = (await session.execute(select(ParsingLog))).scalar_one()
+        assert log.status == "failed"
+        assert log.error_type == "layout_drift"
+        assert log.selector == CARD_SELECTOR
+        assert "layout_drift" in (log.error or "")
+        assert log.finished_at is not None
+        progress = (
+            await session.execute(select(ParsingProgress))
+        ).scalar_one()
+        assert progress.last_page == 3
+
+    assert scheduler._block_streak == 2
+    assert scheduler._block_cooldown_until == past
+    assert scheduler._cooldown_active() is False
+    assert any("ALERT layout_drift" in r.getMessage() for r in caplog.records)
+
+
+async def test_run_parsing_all_detail_layout_drift_keeps_progress(
+    scheduler, scheduler_db, mocker
+):
+    mocker.patch.object(settings, "PAGES_PER_WINDOW", 1)
+    mocker.patch.object(
+        scheduler.list_parser,
+        "fetch_ids",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": "1",
+                    "title": "Python Developer",
+                    "url": "https://hh.ru/vacancy/1",
+                }
+            ]
+        ),
+    )
+    mocker.patch.object(
+        scheduler.detail_parser,
+        "parse",
+        AsyncMock(
+            side_effect=LayoutDriftError(
+                TITLE_SELECTORS[0], "нет заголовка/архива"
+            )
+        ),
+    )
+
+    await scheduler._run_parsing(0)
+
+    async with scheduler_db() as session:
+        log = (await session.execute(select(ParsingLog))).scalar_one()
+        assert log.status == "failed"
+        assert log.error_type == "layout_drift"
+        assert log.selector == TITLE_SELECTORS[0]
+        progress = (await session.execute(select(ParsingProgress))).scalar_one()
+        assert progress.last_page == 0
+        vacancies_count = (
+            await session.execute(select(func.count(Vacancy.hh_id)))
+        ).scalar()
+        assert vacancies_count == 0
+
+
+async def test_run_parsing_all_detail_exceptions_keeps_progress(
+    scheduler, scheduler_db, mocker
+):
+    mocker.patch.object(settings, "PAGES_PER_WINDOW", 1)
+    mocker.patch.object(
+        scheduler.list_parser,
+        "fetch_ids",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": "1",
+                    "title": "Python Developer",
+                    "url": "https://hh.ru/vacancy/1",
+                }
+            ]
+        ),
+    )
+    mocker.patch.object(
+        scheduler.detail_parser, "parse", AsyncMock(side_effect=RuntimeError("boom"))
+    )
+
+    await scheduler._run_parsing(0)
+
+    async with scheduler_db() as session:
+        log = (await session.execute(select(ParsingLog))).scalar_one()
+        assert log.status == "failed"
+        assert log.error_type == "exception"
+        assert log.selector is None
+        progress = (await session.execute(select(ParsingProgress))).scalar_one()
+        assert progress.last_page == 0
+
+
+async def test_run_parsing_partial_detail_drift_moves_progress_and_saves_valid(
+    scheduler, scheduler_db, mocker
+):
+    mocker.patch.object(settings, "PAGES_PER_WINDOW", 1)
+    mocker.patch.object(
+        scheduler.list_parser,
+        "fetch_ids",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": "1",
+                    "title": "Python Developer",
+                    "url": "https://hh.ru/vacancy/1",
+                },
+                {
+                    "id": "2",
+                    "title": "Python Backend",
+                    "url": "https://hh.ru/vacancy/2",
+                },
+            ]
+        ),
+    )
+    mocker.patch.object(
+        scheduler.detail_parser,
+        "parse",
+        AsyncMock(
+            side_effect=[
+                {
+                    "salary": "100 000 ₽",
+                    "experience": (1, 3),
+                    "work_format": "Удалённо",
+                    "skills": ["Python"],
+                    "description": "Описание",
+                },
+                LayoutDriftError(TITLE_SELECTORS[0], "нет заголовка/архива"),
+            ]
+        ),
+    )
+    mocker.patch.object(scheduler.scorer, "compute", return_value=42)
+
+    await scheduler._run_parsing(0)
+
+    async with scheduler_db() as session:
+        log = (await session.execute(select(ParsingLog))).scalar_one()
+        assert log.status == "success"
+        assert log.vacancies_found == 1
+        progress = (await session.execute(select(ParsingProgress))).scalar_one()
+        assert progress.last_page == 1
+        vacancy = (await session.execute(select(Vacancy))).scalar_one()
+        assert vacancy.hh_id == "1"
+        assert vacancy.salary_text == "100 000 ₽"
+
+
+async def test_force_parse_layout_drift_keeps_progress_and_cooldown_streak(
+    scheduler, scheduler_db, mocker, caplog
+):
+    caplog.set_level(logging.ERROR, logger="app.scheduler.parsing_scheduler")
+    search_url = settings.HH_SEARCH_URL
+    async with scheduler_db() as session:
+        session.add(ParsingProgress(search_url=search_url, last_page=5))
+        await session.commit()
+
+    mocker.patch.object(
+        scheduler.list_parser,
+        "fetch_ids",
+        AsyncMock(side_effect=LayoutDriftError(CARD_SELECTOR, "unknown")),
+    )
+    past = utc_now_naive() - timedelta(minutes=5)
+    scheduler._block_streak = 1
+    scheduler._block_cooldown_until = past
+
+    await scheduler.force_parse(pages=1)
+
+    async with scheduler_db() as session:
+        progress = (await session.execute(select(ParsingProgress))).scalar_one()
+        assert progress.last_page == 5
+    assert scheduler._block_streak == 1
+    assert scheduler._block_cooldown_until == past
+    assert any("ALERT layout_drift" in r.getMessage() for r in caplog.records)

@@ -3,6 +3,7 @@ import logging
 
 from app.hh_client import debug_dump, page_utils
 from app.hh_client.interfaces import IVacancyListParser
+from app.hh_client.layout_drift import LayoutDriftError
 from app.hh_client.selectors.list import (
     BLOCKED_SELECTORS,
     BLOCKED_TITLE_MARKERS,
@@ -194,7 +195,18 @@ class HHVacancyListParser(IVacancyListParser):
             state = await self._wait_for_list_state(page_obj)
             if state is None:
                 await _dump_unknown_list_state(page_obj, page)
-                return []
+                logger.error(
+                    "🚨 ALERT layout_drift: неизвестное состояние списка на странице %s "
+                    "(нет карточек, пустого блока и captcha)",
+                    page,
+                )
+                raise LayoutDriftError(
+                    selector=CARD_SELECTOR,
+                    reason=(
+                        f"страница поиска {page}: не найдены карточки, "
+                        "блок пустого результата или captcha"
+                    ),
+                )
             if state[0] == "blocked":
                 logger.error(
                     f"⛔ hh.ru показал блокировку/captcha на странице поиска: {state[1]}"
@@ -204,6 +216,21 @@ class HHVacancyListParser(IVacancyListParser):
                 logger.info(f"Страница поиска {page} пуста: вакансий не найдено")
                 return []
 
-            return await self._collect_cards(page_obj, page)
+            vacancies = await self._collect_cards(page_obj, page)
+            if not vacancies:
+                await _dump_unknown_list_state(page_obj, page)
+                logger.error(
+                    "🚨 ALERT layout_drift: карточки на странице %s есть, "
+                    "но ни одна не разобрана",
+                    page,
+                )
+                raise LayoutDriftError(
+                    selector=CARD_TITLE_LINK_SELECTOR,
+                    reason=(
+                        f"страница поиска {page}: карточки найдены, "
+                        "но ссылки/идентификаторы вакансий не извлечены"
+                    ),
+                )
+            return vacancies
         finally:
             await page_obj.close()

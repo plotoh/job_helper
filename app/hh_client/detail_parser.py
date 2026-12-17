@@ -7,6 +7,12 @@ from playwright.async_api import BrowserContext
 
 from app.hh_client import debug_dump, page_utils
 from app.hh_client.interfaces import IVacancyDetailParser
+from app.hh_client.layout_drift import (
+    OPTIONAL_DETAIL_FIELDS,
+    LayoutDriftError,
+    OptionalFieldCounter,
+    missing_optional_fields,
+)
 from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 from app.hh_client.selectors.detail import (
     DESCRIPTION_SELECTOR,
@@ -43,6 +49,13 @@ def _parse_experience(exp_text: str) -> Optional[Tuple[int, int]]:
 
 
 class HHVacancyDetailParser(IVacancyDetailParser):
+    def __init__(self) -> None:
+        self.missing_field_counter = OptionalFieldCounter()
+
+    @property
+    def missing_field_counts(self) -> Dict[str, int]:
+        return self.missing_field_counter.snapshot()
+
     async def _handle_dialogs(self, page):
         await page_utils.handle_dialogs(page)
 
@@ -182,11 +195,34 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                 return details
 
             if ready is None:
-                logger.warning(f"Заголовок не найден на {url} — вероятно архив или регион")
+                logger.warning(
+                    f"Заголовок и признак архива не найдены на {url} — layout_drift"
+                )
                 await self._dump_page_debug(page, url)
-                return details
+                selector = TITLE_SELECTORS[0]
+                logger.error(
+                    "🚨 ALERT layout_drift: детальная страница %s без заголовка/архива "
+                    "(selector=%s)",
+                    url,
+                    selector,
+                )
+                raise LayoutDriftError(
+                    selector=selector,
+                    reason=(
+                        f"страница {url}: не найдены заголовок вакансии "
+                        "или признак архива"
+                    ),
+                )
 
             await self._collect_details(page, details)
+            missing = missing_optional_fields(details, OPTIONAL_DETAIL_FIELDS)
+            for field in missing:
+                self.missing_field_counter.record(field)
+                logger.warning(
+                    "⚠️ layout_drift (необязательное поле): %s отсутствует на %s",
+                    field,
+                    url,
+                )
         except Exception as e:
             logger.error(f"Ошибка при парсинге {url}: {e}")
             raise

@@ -19,6 +19,7 @@ def _baseline_columns() -> dict[str, set[str]]:
     columns["accounts"].difference_update(
         {"updated_at", "profile_version", "profile_fingerprint"}
     )
+    columns["parsing_log"].difference_update({"error_type", "selector"})
     return columns
 
 
@@ -91,4 +92,4 @@ def test_managed_indexes_match_0003_revision():
 
 def test_single_head_revision():
     heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
-    assert heads == ["0005_browser_profiles"]
+    assert heads == ["0006_parsing_log_drift"]
