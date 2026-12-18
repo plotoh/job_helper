@@ -31,6 +31,11 @@ def outcome_effects(
     outcome_unknown: дневная квота расходуется (done_count++), но вакансия
     для других аккаунтов не закрывается (used_count не трогаем) — это
     осознанное решение, см. docs/OPS.md.
+
+    unconfirmed: консервативно списываем дневной лимит (increment_done=True),
+    но НЕ увеличиваем used_count (вакансия остаётся доступной для других до
+    ручного разбора), error_type="unconfirmed", глобальная блокировка
+    вакансии обрабатывается в _do_response отдельно.
     """
     if status_value in SUCCESS_STATUSES:
         return OutcomeEffects(increment_used=True, increment_done=True)
@@ -55,11 +60,18 @@ def outcome_effects(
 
     if status_value == ResponseStatus.AUTH_REQUIRED.value:
         return OutcomeEffects(
-            error_type="auth",
+            error_type="auth_required",
             error_text="auth_required: cookies expired",
         )
 
     if status_value == ResponseStatus.ARCHIVED.value:
         return OutcomeEffects(deactivate_vacancy=True)
+
+    if status_value == ResponseStatus.UNCONFIRMED.value:
+        return OutcomeEffects(
+            increment_done=True,
+            error_type="unconfirmed",
+            error_text="unconfirmed: отклик не подтверждён, требуется ручной разбор",
+        )
 
     return OutcomeEffects()

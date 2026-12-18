@@ -102,7 +102,7 @@ async def _collect() -> tuple[list[dict], dict]:
         })
 
     if len(recent_types) >= AUTH_STREAK and all(
-        t == "auth" for t in recent_types
+        t == "auth_required" for t in recent_types
     ):
         alerts.append({
             "code": "auth_required_streak",

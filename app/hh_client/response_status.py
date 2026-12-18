@@ -19,6 +19,10 @@ class ResponseStatus(str, Enum):
     # Отклик отправлен, но маркер успеха не найден и явной ошибки нет.
     # Вакансия не должна предлагаться повторно, но и успехом это не считается.
     OUTCOME_UNKNOWN = "outcome_unknown"
+    # Неподтверждённый отклик: после клика нет маркера успеха/ошибки,
+    # терминален для аккаунта, глобальная блокировка вакансии для всех,
+    # консервативно списывает дневной лимит, записывается в response_errors.
+    UNCONFIRMED = "unconfirmed"
 
     def __str__(self) -> str:  # чтобы f-строки давали "success", а не "ResponseStatus.SUCCESS"
         return self.value
@@ -35,6 +39,7 @@ TERMINAL_STATUSES = frozenset({
     ResponseStatus.AUTH_REQUIRED.value,
     ResponseStatus.FAILED.value,
     ResponseStatus.OUTCOME_UNKNOWN.value,
+    ResponseStatus.UNCONFIRMED.value,
 })
 
 # Статусы, которые считаются состоявшимся откликом (идут в статистику).

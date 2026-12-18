@@ -41,7 +41,7 @@ async def _collect() -> dict:
         )
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
         auth_errors_last_hour = await db_stats.errors_since(
-            session, hour_ago, error_type="auth"
+            session, hour_ago, error_type="auth_required"
         )
         last_parsing = await db_stats.last_parsing_at(session)
 

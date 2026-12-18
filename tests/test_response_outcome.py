@@ -38,7 +38,7 @@ def test_unknown_raw_status():
 
 def test_auth_required():
     effects = outcome_effects(ResponseStatus.AUTH_REQUIRED.value)
-    assert effects.error_type == "auth"
+    assert effects.error_type == "auth_required"
     assert effects.increment_done is False
 
 
@@ -62,3 +62,10 @@ def test_other_terminal_statuses_have_no_side_effects(status):
     assert effects.increment_done is False
     assert effects.error_type is None
     assert effects.deactivate_vacancy is False
+
+
+def test_unconfirmed_spends_quota_not_used_count():
+    effects = outcome_effects(ResponseStatus.UNCONFIRMED.value)
+    assert effects.increment_done is True
+    assert effects.increment_used is False
+    assert effects.error_type == "unconfirmed"

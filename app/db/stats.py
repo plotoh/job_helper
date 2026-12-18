@@ -22,13 +22,16 @@ from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
 from app.hh_client.response_status import SUCCESS_STATUSES
 
 # outcome_unknown — не ошибка, а отдельная категория (у неё свой счётчик).
+# unconfirmed — тоже не ошибка для алерта доли ошибок (отдельная метрика/счётчик).
 # NULL-типы тоже ошибки, поэтому нужен is_(None), а не просто !=.
 NOT_UNKNOWN_ERROR = or_(
     ResponseError.error_type.is_(None),
     ResponseError.error_type != "outcome_unknown",
+    ResponseError.error_type != "unconfirmed",
 )
 
 _UNKNOWN_STATUS = "outcome_unknown"
+_UNCONFIRMED_STATUS = "unconfirmed"
 
 
 def unknown_rate(success_count: int, unknown_count: int) -> float:
@@ -143,7 +146,7 @@ async def accounts_daily_breakdown(
     """Разбивка по аккаунтам за день тремя запросами (без N+1 на аккаунт).
 
     Возвращает (стейты на сегодня по account_id, счётчики откликов по
-    (account_id, статус), счётчики ошибок по account_id без outcome_unknown).
+    (account_id, статус), счётчики ошибок по account_id без outcome_unknown/unconfirmed).
     """
     states = {
         int(state.account_id): state
@@ -156,7 +159,7 @@ async def accounts_daily_breakdown(
         .all()
     }
 
-    counted_statuses = set(SUCCESS_STATUSES) | {_UNKNOWN_STATUS, "test_required"}
+    counted_statuses = set(SUCCESS_STATUSES) | {_UNKNOWN_STATUS, _UNCONFIRMED_STATUS, "test_required"}
     response_counts: Dict[Tuple[int, str], int] = {}
     for account_id, status, count in (
         await session.execute(
@@ -192,13 +195,28 @@ async def accounts_daily_breakdown(
 
 def responses_for_account(
     response_counts: Dict[Tuple[int, str], int], account_id: int
-) -> Tuple[int, int, int]:
-    """(success, unknown, test_required) для аккаунта из разбивки."""
+) -> Tuple[int, int, int, int]:
+    """(success, unknown, unconfirmed, test_required) для аккаунта из разбивки."""
     success = sum(
         count
         for (acc, status), count in response_counts.items()
         if acc == account_id and status in SUCCESS_STATUSES
     )
     unknown = response_counts.get((account_id, _UNKNOWN_STATUS), 0)
+    unconfirmed = response_counts.get((account_id, _UNCONFIRMED_STATUS), 0)
     tests = response_counts.get((account_id, "test_required"), 0)
-    return success, unknown, tests
+    return success, unknown, unconfirmed, tests
+
+
+async def unconfirmed_count_since(
+    session: AsyncSession, since: datetime
+) -> int:
+    """Количество unconfirmed откликов с since (отдельная метрика, не входит в алерт доли ошибок)."""
+    return (
+        await session.execute(
+            select(func.count(ResponseError.id)).where(
+                ResponseError.created_at >= since,
+                ResponseError.error_type == "unconfirmed",
+            )
+        )
+    ).scalar() or 0

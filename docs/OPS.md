@@ -61,8 +61,9 @@ LOG_MAX_TOTAL_BYTES=1073741824
 | `hhparser_vacancies_actual` | актуальных вакансий |
 | `hhparser_responses_today{outcome="success"}` | успешные отклики за МСК-день |
 | `hhparser_responses_today{outcome="unknown"}` | исходы `outcome_unknown` |
-| `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown`) |
+| `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown` и `unconfirmed`) |
 | `hhparser_auth_errors_last_hour` | `auth_required` за час |
+| `hhparser_unconfirmed_today` | `unconfirmed` отклики за МСК-день |
 | `hhparser_last_parsing_age_seconds` | сколько секунд назад завершался парсинг (`-1` — не было) |
 | `hhparser_parsing_layout_drift_today` | failed-записи парсинга с `error_type=layout_drift` за МСК-день |
 | `hhparser_parsing_failures_today{error_type,selector}` | failed-записи парсинга за МСК-день в разрезе типа и селектора |
@@ -98,7 +99,7 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | Переменная | По умолчанию | Условие |
 |---|---|---|
 | `ALERT_MAX_PARSING_AGE_HOURS` | `6` | парсинг не запускался дольше N часов |
-| `ALERT_AUTH_STREAK` | `3` | N последних ошибок подряд — `auth` |
+| `ALERT_AUTH_STREAK` | `3` | N последних ошибок подряд — `auth_required` |
 | `ALERT_ZERO_RESPONSES_BY_HOUR` | `12` | после N:00 МСК 0 успешных откликов |
 | `ALERT_LAYOUT_DRIFT_HOURS` | `24` | failed-записи парсинга с `error_type=layout_drift` за последние N часов |
 
@@ -117,4 +118,5 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | `hhparser_last_parsing_age_seconds` растёт | `logs/worker.log`, cookies основного аккаунта (`cookies/<username>.txt`), `parsing_log.status` |
 | `auth_required` подряд | обновить файл cookies основного/проблемного аккаунта (worker подхватит его автоматически), проверить логин на hh.ru |
 | `outcome_unknown` много | открыть `logs/responses/responses_YYYY-MM-DD.txt`, проверить отклики вручную на hh.ru |
+| `unconfirmed` есть | открыть `logs/responses/responses_YYYY-MM-DD.txt`, проверить отклики на hh.ru, решить вручную (UI разбора в #7) |
 | Логи не чистятся | `LOG_LEVEL`/`LOGS_DIR` в контейнере, права на volume `LOGS_HOST_DIR` |
