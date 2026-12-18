@@ -30,7 +30,15 @@
    docker exec -it hhparser_db psql -U user -d hhparser -c "SELECT version_num FROM alembic_version;"
    ```
 
-   Ожидается `0005_browser_profiles`.
+   Ожидается `0006_parsing_log_drift`.
+
+## Что делает миграция `0006_parsing_log_drift`
+
+Добавляет nullable-колонки `parsing_log.error_type` и `parsing_log.selector`
+для классификации сбоев парсинга в метриках и алертах (дрейф вёрстки,
+captcha/429, исключения). Текст `error` не парсится. Существующие записи
+получают `NULL`; колонки доступны для агрегаций и не ломают старые данные.
+`downgrade` удаляет обе колонки.
 
 ## Что делает миграция `0005_browser_profiles`
 
@@ -133,12 +141,13 @@ FROM account_vacancy WHERE response_date IS NOT NULL;
 |---|---|
 | БД пустая | `upgrade head` с нуля |
 | Есть `alembic_version` | `upgrade head` |
-| Схема в снимке `0001_baseline` (нет `accounts.updated_at`, нет индексов 0003) | штамп `0001_baseline`, затем `upgrade head` (включая конверсию 0002) |
-| Схема соответствует актуальным моделям (есть `updated_at`, `profile_version`/`profile_fingerprint` и все 5 индексов 0003) | штамп head, `upgrade head` — no-op |
+| Схема в снимке `0001_baseline` (нет `accounts.updated_at`, полей `0006`, нет индексов 0003) | штамп `0001_baseline`, затем `upgrade head` (включая конверсию 0002) |
+| Схема соответствует актуальным моделям (есть `updated_at`, `profile_version`/`profile_fingerprint`, `parsing_log.error_type`/`selector` и все 5 индексов 0003) | штамп head, `upgrade head` — no-op |
 | Частичная/неизвестная комбинация | `RuntimeError` с деталями — ручная проверка, мигратор ничего не применяет |
 
 Перед первым запуском на существующей БД проверьте на копии:
-`alembic_version`, наличие `accounts.updated_at` и индексов
+`alembic_version`, наличие `accounts.updated_at`,
+`parsing_log.error_type`/`selector` и индексов
 `ix_vacancies_actual_created`, `ix_account_vacancy_account_date`,
 `ix_account_vacancy_hh_status`, `ix_response_errors_account_created`,
 `ix_parsing_log_window_started`.

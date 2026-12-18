@@ -10,6 +10,7 @@
     ALERT_ZERO_RESPONSES_BY_HOUR=12
     ALERT_UNKNOWN_RATE=0.25
     ALERT_UNKNOWN_MIN_TOTAL=5
+    ALERT_LAYOUT_DRIFT_HOURS=24
 
 Запуск:
     python -m scripts.check_alerts
@@ -66,11 +67,7 @@ async def _collect() -> tuple[list[dict], dict]:
     parsing_age = (
         max(0.0, (now - last_parsing).total_seconds()) if last_parsing else None
     )
-    layout_drift_events = sum(
-        count
-        for error_type, _selector, count in parsing_failures
-        if error_type == LAYOUT_DRIFT_ERROR_TYPE
-    )
+    layout_drift_events = db_stats.count_layout_drift(parsing_failures)
     layout_drift_selectors = sorted({
         selector or ""
         for error_type, selector, _count in parsing_failures
@@ -99,7 +96,7 @@ async def _collect() -> tuple[list[dict], dict]:
         alerts.append({
             "code": "parsing_layout_drift",
             "message": (
-                f"Дрейф вёрстки парсинга: {layout_drift_events} failed-окон "
+                f"Дрейф вёрстки парсинга: {layout_drift_events} failed-записей "
                 f"за {LAYOUT_DRIFT_HOURS:g} ч (селекторы: {selectors_text})"
             ),
         })

@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import stats as db_stats
 from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
-from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
 from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
 from app.web.deps import get_session
@@ -39,11 +38,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
     parsing_failures_today = await db_stats.parsing_failures_since(
         session, start_of_day
     )
-    parsing_layout_drift_today = sum(
-        count
-        for error_type, _selector, count in parsing_failures_today
-        if error_type == LAYOUT_DRIFT_ERROR_TYPE
-    )
+    parsing_layout_drift_today = db_stats.count_layout_drift(parsing_failures_today)
 
     states, response_counts, error_counts = await db_stats.accounts_daily_breakdown(
         session, today, start_of_day
@@ -155,11 +150,7 @@ async def metrics(session: AsyncSession = Depends(get_session)):
     parsing_failures_today = await db_stats.parsing_failures_since(
         session, start_of_day
     )
-    parsing_layout_drift_today = sum(
-        count
-        for error_type, _selector, count in parsing_failures_today
-        if error_type == LAYOUT_DRIFT_ERROR_TYPE
-    )
+    parsing_layout_drift_today = db_stats.count_layout_drift(parsing_failures_today)
 
     lines = [
         "# HELP hhparser_accounts_total Количество аккаунтов",

@@ -9,7 +9,11 @@ from app.hh_client import debug_dump
 from app.hh_client import detail_parser as detail_parser_module
 from app.hh_client import list_parser as list_parser_module
 from app.hh_client.detail_parser import HHVacancyDetailParser
-from app.hh_client.layout_drift import OPTIONAL_DETAIL_FIELDS, LayoutDriftError
+from app.hh_client.layout_drift import (
+    LAYOUT_DRIFT_ERROR_TYPE,
+    OPTIONAL_DETAIL_FIELDS,
+    LayoutDriftError,
+)
 from app.hh_client.list_parser import (
     BLOCKED_SELECTORS,
     CARD_SELECTOR,
@@ -18,7 +22,7 @@ from app.hh_client.list_parser import (
     HHVacancyListParser,
     ParsingBlockedError,
 )
-from app.hh_client.selectors.detail import TITLE_SELECTORS
+from app.hh_client.selectors.detail import PRIMARY_TITLE_SELECTOR
 
 
 class _Element:
@@ -167,8 +171,8 @@ async def test_detail_parser_missing_mandatory_raises_layout_drift(
             "https://hh.ru/vacancy/77", _context_for(page)
         )
 
-    assert exc_info.value.error_type == "layout_drift"
-    assert exc_info.value.selector == TITLE_SELECTORS[0]
+    assert exc_info.value.error_type == LAYOUT_DRIFT_ERROR_TYPE
+    assert exc_info.value.selector == PRIMARY_TITLE_SELECTOR
     dump.assert_awaited_once_with(page, "detail_fail_77", screenshot=False)
     assert page.closed is True
 
@@ -240,7 +244,7 @@ async def test_list_parser_unknown_state_raises_layout_drift_and_dumps(
             "https://hh.ru/search/vacancy?text=Python", 2, _context_for(page)
         )
 
-    assert exc_info.value.error_type == "layout_drift"
+    assert exc_info.value.error_type == LAYOUT_DRIFT_ERROR_TYPE
     assert exc_info.value.selector == CARD_SELECTOR
     dump.assert_awaited_once_with(page, "list_unknown_p2", screenshot=False)
     assert page.closed is True
@@ -255,7 +259,7 @@ async def test_list_parser_cards_without_links_raise_layout_drift(mocker):
             "https://hh.ru/search/vacancy?text=Python", 1, _context_for(page)
         )
 
-    assert exc_info.value.error_type == "layout_drift"
+    assert exc_info.value.error_type == LAYOUT_DRIFT_ERROR_TYPE
     assert exc_info.value.selector == CARD_TITLE_LINK_SELECTOR
     dump.assert_awaited_once_with(page, "list_unknown_p1", screenshot=False)
     assert page.closed is True

@@ -117,19 +117,13 @@ async def parsing_failures_since(
     ]
 
 
-async def parsing_layout_drift_since(
-    session: AsyncSession, since: datetime
-) -> int:
-    """Количество failed-окон парсинга с error_type=layout_drift с since."""
-    return (
-        await session.execute(
-            select(func.count(ParsingLog.id)).where(
-                ParsingLog.started_at >= since,
-                ParsingLog.status == "failed",
-                ParsingLog.error_type == LAYOUT_DRIFT_ERROR_TYPE,
-            )
-        )
-    ).scalar() or 0
+def count_layout_drift(failures: List[Tuple[Optional[str], Optional[str], int]]) -> int:
+    """Количество failed-записей с error_type=layout_drift в разбивке сбоев."""
+    return sum(
+        count
+        for error_type, _selector, count in failures
+        if error_type == LAYOUT_DRIFT_ERROR_TYPE
+    )
 
 
 async def last_parsing_at(session: AsyncSession) -> Optional[datetime]:

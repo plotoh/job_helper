@@ -11,9 +11,14 @@ from app.hh_client import list_parser as list_parser_module
 from app.hh_client.debug_dump import dump_page_debug
 from app.hh_client.detail_parser import HHVacancyDetailParser
 from app.hh_client.hh_response import HHResponseService
-from app.hh_client.layout_drift import OPTIONAL_DETAIL_FIELDS, LayoutDriftError
+from app.hh_client.layout_drift import (
+    LAYOUT_DRIFT_ERROR_TYPE,
+    OPTIONAL_DETAIL_FIELDS,
+    LayoutDriftError,
+)
 from app.hh_client.list_parser import (
     CARD_SELECTOR,
+    CARD_TITLE_LINK_SELECTOR,
     HHVacancyListParser,
     ParsingBlockedError,
 )
@@ -30,7 +35,7 @@ from app.hh_client.response_states import (
     probe_auth_state,
 )
 from app.hh_client.response_status import ResponseStatus
-from app.hh_client.selectors.detail import TITLE_SELECTORS
+from app.hh_client.selectors.detail import PRIMARY_TITLE_SELECTOR
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "hh"
 
@@ -159,7 +164,7 @@ async def test_list_parser_captcha_raises(browser):
 async def test_list_parser_unknown_state_raises_layout_drift(
     browser, monkeypatch, tmp_path
 ):
-    """Неизвестное состояние списка → layout_drift, дамп и алерт в логе."""
+    """Неизвестное состояние списка → дрейф вёрстки, дамп и алерт в логе."""
     monkeypatch.setattr(list_parser_module, "LIST_READY_TIMEOUT_SECONDS", 0.5)
     monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
     async with FixtureContext(browser, "list_unknown") as context:
@@ -169,11 +174,31 @@ async def test_list_parser_unknown_state_raises_layout_drift(
                 "https://hh.ru/search/vacancy?text=python", 3, context
             )
 
-        assert exc_info.value.error_type == "layout_drift"
+        assert exc_info.value.error_type == LAYOUT_DRIFT_ERROR_TYPE
         assert exc_info.value.selector == CARD_SELECTOR
 
     dumps = list((tmp_path / "debug").glob("*_list_unknown_p3.html"))
     assert dumps, "дамп неизвестного состояния списка не сохранён"
+
+
+@pytest.mark.asyncio
+async def test_list_parser_cards_without_links_raises_layout_drift(
+    browser, monkeypatch, tmp_path
+):
+    """Карточки без ссылок/идентификаторов → дрейф вёрстки, дамп и алерт."""
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    async with FixtureContext(browser, "list_cards_without_links") as context:
+        parser = HHVacancyListParser()
+        with pytest.raises(LayoutDriftError) as exc_info:
+            await parser.fetch_ids(
+                "https://hh.ru/search/vacancy?text=python", 4, context
+            )
+
+        assert exc_info.value.error_type == LAYOUT_DRIFT_ERROR_TYPE
+        assert exc_info.value.selector == CARD_TITLE_LINK_SELECTOR
+
+    dumps = list((tmp_path / "debug").glob("*_list_unknown_p4.html"))
+    assert dumps, "дамп страницы с неразобранными карточками не сохранён"
 
 
 # === DETAIL PARSER TESTS ===
@@ -220,7 +245,7 @@ async def test_detail_parser_archived_vacancy(browser):
 async def test_detail_parser_missing_mandatory_raises_layout_drift(
     browser, monkeypatch, tmp_path
 ):
-    """Детальная без заголовка/архива → layout_drift и дамп страницы."""
+    """Детальная без заголовка/архива → дрейф вёрстки и дамп страницы."""
     monkeypatch.setattr(detail_parser_module, "READY_TIMEOUT_SECONDS", 0.5)
     monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
     async with FixtureContext(browser, "detail_no_mandatory") as context:
@@ -228,11 +253,11 @@ async def test_detail_parser_missing_mandatory_raises_layout_drift(
         with pytest.raises(LayoutDriftError) as exc_info:
             await parser.parse("https://hh.ru/vacancy/100001", context)
 
-        assert exc_info.value.error_type == "layout_drift"
-        assert exc_info.value.selector == TITLE_SELECTORS[0]
+        assert exc_info.value.error_type == LAYOUT_DRIFT_ERROR_TYPE
+        assert exc_info.value.selector == PRIMARY_TITLE_SELECTOR
 
     dumps = list((tmp_path / "debug").glob("*_detail_fail_100001.html"))
-    assert dumps, "дамп детальной страницы с layout_drift не сохранён"
+    assert dumps, "дамп детальной страницы с дрейфом вёрстки не сохранён"
 
 
 @pytest.mark.asyncio

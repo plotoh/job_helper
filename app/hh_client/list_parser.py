@@ -48,10 +48,6 @@ def _raise_if_blocked_response(response, page: int) -> None:
 
 
 async def _dump_unknown_list_state(page_obj, page: int) -> None:
-    logger.warning(
-        "Не дождались карточек или блока пустого поиска — "
-        "страница не распознана (таймаут/сбой загрузки)"
-    )
     try:
         await debug_dump.dump_page_debug(
             page_obj, f"list_unknown_p{page}", screenshot=False
@@ -194,9 +190,14 @@ class HHVacancyListParser(IVacancyListParser):
 
             state = await self._wait_for_list_state(page_obj)
             if state is None:
+                logger.warning(
+                    "Страница поиска %s: не дождались карточек или блока "
+                    "пустого поиска — состояние не распознано",
+                    page,
+                )
                 await _dump_unknown_list_state(page_obj, page)
                 logger.error(
-                    "🚨 ALERT layout_drift: неизвестное состояние списка на странице %s "
+                    "🚨 Дрейф вёрстки: неизвестное состояние списка на странице %s "
                     "(нет карточек, пустого блока и captcha)",
                     page,
                 )
@@ -218,9 +219,14 @@ class HHVacancyListParser(IVacancyListParser):
 
             vacancies = await self._collect_cards(page_obj, page)
             if not vacancies:
+                logger.warning(
+                    "Страница поиска %s: карточки найдены, но ни одна не разобрана "
+                    "(ссылки/идентификаторы не извлечены)",
+                    page,
+                )
                 await _dump_unknown_list_state(page_obj, page)
                 logger.error(
-                    "🚨 ALERT layout_drift: карточки на странице %s есть, "
+                    "🚨 Дрейф вёрстки: карточки на странице %s есть, "
                     "но ни одна не разобрана",
                     page,
                 )

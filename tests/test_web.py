@@ -18,6 +18,8 @@ from app.db.models import (
     ResponseError,
     Vacancy,
 )
+from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
+from app.hh_client.list_parser import CARD_SELECTOR
 from app.utils.time_utils import msk_today, utc_now_naive
 
 
@@ -174,7 +176,7 @@ async def test_stats_and_metrics(client, web_factory):
 async def test_stats_and_metrics_expose_parsing_layout_drift(client, web_factory):
     await _seed_account(web_factory)
     now = utc_now_naive()
-    selector = '[data-qa="vacancy-serp__vacancy"]'
+    selector = CARD_SELECTOR
     async with web_factory() as session:
         session.add_all([
             ParsingLog(
@@ -182,8 +184,8 @@ async def test_stats_and_metrics_expose_parsing_layout_drift(client, web_factory
                 started_at=now,
                 finished_at=now,
                 status="failed",
-                error="layout_drift: неизвестное состояние списка",
-                error_type="layout_drift",
+                error="дрейф вёрстки: неизвестное состояние списка",
+                error_type=LAYOUT_DRIFT_ERROR_TYPE,
                 selector=selector,
             ),
             ParsingLog(
@@ -205,7 +207,7 @@ async def test_stats_and_metrics_expose_parsing_layout_drift(client, web_factory
     escaped_selector = selector.replace('"', '\\"')
     assert (
         "hhparser_parsing_failures_today{"
-        f'error_type="layout_drift",selector="{escaped_selector}"'
+        f'error_type="{LAYOUT_DRIFT_ERROR_TYPE}",selector="{escaped_selector}"'
         "} 1"
     ) in metrics
     assert (

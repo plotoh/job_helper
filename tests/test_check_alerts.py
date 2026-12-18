@@ -6,6 +6,8 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.db.models import Account, AccountVacancy, Base, ParsingLog, ResponseError
+from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
+from app.hh_client.list_parser import CARD_SELECTOR
 from app.utils.time_utils import MSK_TZ, msk_day_start_utc_naive, utc_now_naive
 
 FIXED_MSK_NOW = datetime(2026, 12, 14, 13, 0, tzinfo=MSK_TZ)  # 13:00 МСК, после порога 12:00
@@ -157,7 +159,7 @@ async def test_parsing_layout_drift_alert(alerts_factory):
 
     now = utc_now_naive()
     day_start = msk_day_start_utc_naive(date(2026, 12, 14))
-    selector = '[data-qa="vacancy-serp__vacancy"]'
+    selector = CARD_SELECTOR
     async with alerts_factory() as session:
         _seed_fresh_parsing(session, now)
         session.add_all([
@@ -171,8 +173,8 @@ async def test_parsing_layout_drift_alert(alerts_factory):
                 started_at=now - timedelta(minutes=30),
                 finished_at=now - timedelta(minutes=29),
                 status="failed",
-                error="layout_drift: неизвестное состояние списка",
-                error_type="layout_drift",
+                error="дрейф вёрстки: неизвестное состояние списка",
+                error_type=LAYOUT_DRIFT_ERROR_TYPE,
                 selector=selector,
             ),
         ])
@@ -180,8 +182,33 @@ async def test_parsing_layout_drift_alert(alerts_factory):
 
     alerts, metrics = await _collect()
     assert _codes(alerts) == {"parsing_layout_drift"}
+    assert any("Дрейф вёрстки" in a["message"] for a in alerts)
     assert metrics["parsing_layout_drift_events"] == 1
     assert metrics["parsing_layout_drift_selectors"] == [selector]
+
+
+async def test_parsing_layout_drift_older_than_window_ignored(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    async with alerts_factory() as session:
+        _seed_fresh_parsing(session, now)
+        session.add(
+            ParsingLog(
+                window_index=1,
+                started_at=now - timedelta(hours=25),
+                finished_at=now - timedelta(hours=25) + timedelta(minutes=1),
+                status="failed",
+                error="дрейф вёрстки: неизвестное состояние списка",
+                error_type=LAYOUT_DRIFT_ERROR_TYPE,
+                selector=CARD_SELECTOR,
+            )
+        )
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert "parsing_layout_drift" not in _codes(alerts)
+    assert metrics["parsing_layout_drift_events"] == 0
 
 
 async def test_outcome_unknown_rate_ignores_small_sample(alerts_factory):

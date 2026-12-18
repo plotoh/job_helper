@@ -166,7 +166,7 @@ class ParsingLog(Base):
     status = Column(String, nullable=False)  # success, failed
     error = Column(String, nullable=True)
     # Классификация сбоя для метрик/алертов: не парсим error-текст.
-    error_type = Column(String, nullable=True)  # например layout_drift
+    error_type = Column(String, nullable=True)  # код класса (LAYOUT_DRIFT_ERROR_TYPE)
     selector = Column(String, nullable=True)  # ожидаемый селектор реестра
 
     __table_args__ = (
