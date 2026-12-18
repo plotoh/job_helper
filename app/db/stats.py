@@ -5,7 +5,7 @@
 (например, фильтр outcome_unknown). Теперь единый источник.
 """
 from datetime import date, datetime
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,7 @@ from app.db.models import (
     ResponseError,
     Vacancy,
 )
+from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
 from app.hh_client.response_status import SUCCESS_STATUSES
 
 # outcome_unknown — не ошибка, а отдельная категория (у неё свой счётчик).
@@ -90,6 +91,39 @@ async def errors_since(
             select(func.count(ResponseError.id)).where(*conditions)
         )
     ).scalar() or 0
+
+
+async def parsing_failures_since(
+    session: AsyncSession, since: datetime
+) -> List[Tuple[Optional[str], Optional[str], int]]:
+    """Сбои парсинга с since, сгруппированные по (error_type, selector)."""
+    rows = (
+        await session.execute(
+            select(
+                ParsingLog.error_type,
+                ParsingLog.selector,
+                func.count(ParsingLog.id),
+            )
+            .where(
+                ParsingLog.started_at >= since,
+                ParsingLog.status == "failed",
+            )
+            .group_by(ParsingLog.error_type, ParsingLog.selector)
+        )
+    ).all()
+    return [
+        (error_type, selector, int(count))
+        for error_type, selector, count in rows
+    ]
+
+
+def count_layout_drift(failures: List[Tuple[Optional[str], Optional[str], int]]) -> int:
+    """Количество failed-записей с error_type=layout_drift в разбивке сбоев."""
+    return sum(
+        count
+        for error_type, _selector, count in failures
+        if error_type == LAYOUT_DRIFT_ERROR_TYPE
+    )
 
 
 async def last_parsing_at(session: AsyncSession) -> Optional[datetime]:

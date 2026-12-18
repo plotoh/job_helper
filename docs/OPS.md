@@ -46,6 +46,10 @@ LOG_MAX_TOTAL_BYTES=1073741824
   `message`, `exc_info`). Удобно для `jq`/сборщиков; по умолчанию выключено.
 - Ротация: `worker.log` — 10 МБ × 5 файлов; аккаунтные логи — по одному
   файлу на аккаунт в `accounts/`.
+- Дрейф вёрстки: ошибки `🚨 Дрейф вёрстки` / `🚨 ALERT дрейф вёрстки`
+  сопровождаются дампом в `logs/debug/`; отсутствие необязательных полей
+  детальной пишется warning по каждому полю (`счётчик=N`), а в конце окна
+  или принудительного парсинга — сводка счётчиков.
 
 ## Метрики
 
@@ -60,6 +64,8 @@ LOG_MAX_TOTAL_BYTES=1073741824
 | `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown`) |
 | `hhparser_auth_errors_last_hour` | `auth_required` за час |
 | `hhparser_last_parsing_age_seconds` | сколько секунд назад завершался парсинг (`-1` — не было) |
+| `hhparser_parsing_layout_drift_today` | failed-записи парсинга с `error_type=layout_drift` за МСК-день |
+| `hhparser_parsing_failures_today{error_type,selector}` | failed-записи парсинга за МСК-день в разрезе типа и селектора |
 
 Снимок в JSON (включая размер `LOGS_DIR`):
 
@@ -94,6 +100,7 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | `ALERT_MAX_PARSING_AGE_HOURS` | `6` | парсинг не запускался дольше N часов |
 | `ALERT_AUTH_STREAK` | `3` | N последних ошибок подряд — `auth` |
 | `ALERT_ZERO_RESPONSES_BY_HOUR` | `12` | после N:00 МСК 0 успешных откликов |
+| `ALERT_LAYOUT_DRIFT_HOURS` | `24` | failed-записи парсинга с `error_type=layout_drift` за последние N часов |
 
 ### Как доставлять
 

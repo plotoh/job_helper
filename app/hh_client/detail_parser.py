@@ -1,17 +1,24 @@
 # app/hh_client/detail_parser.py
 import logging
 import re
+from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from playwright.async_api import BrowserContext
 
 from app.hh_client import debug_dump, page_utils
 from app.hh_client.interfaces import IVacancyDetailParser
+from app.hh_client.layout_drift import (
+    OPTIONAL_DETAIL_FIELDS,
+    LayoutDriftError,
+    missing_optional_fields,
+)
 from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 from app.hh_client.selectors.detail import (
     DESCRIPTION_SELECTOR,
     EXPERIENCE_SELECTOR,
     NO_EXPERIENCE_MARKERS,
+    PRIMARY_TITLE_SELECTOR,
     SALARY_SELECTOR,
     SKILL_FALLBACK_SELECTORS,
     SKILL_ITEM_SELECTORS,
@@ -43,6 +50,13 @@ def _parse_experience(exp_text: str) -> Optional[Tuple[int, int]]:
 
 
 class HHVacancyDetailParser(IVacancyDetailParser):
+    def __init__(self) -> None:
+        self._missing_field_counts: Counter[str] = Counter()
+
+    @property
+    def missing_field_counts(self) -> Dict[str, int]:
+        return dict(self._missing_field_counts)
+
     async def _handle_dialogs(self, page):
         await page_utils.handle_dialogs(page)
 
@@ -182,11 +196,39 @@ class HHVacancyDetailParser(IVacancyDetailParser):
                 return details
 
             if ready is None:
-                logger.warning(f"Заголовок не найден на {url} — вероятно архив или регион")
+                logger.warning(
+                    "Заголовок и признак архива не найдены на %s — дрейф вёрстки",
+                    url,
+                )
                 await self._dump_page_debug(page, url)
-                return details
+                selector = PRIMARY_TITLE_SELECTOR
+                logger.error(
+                    "🚨 Дрейф вёрстки: детальная страница %s без заголовка/архива "
+                    "(selector=%s)",
+                    url,
+                    selector,
+                )
+                raise LayoutDriftError(
+                    selector=selector,
+                    reason=(
+                        f"страница {url}: не найдены заголовок вакансии "
+                        "или признак архива"
+                    ),
+                )
 
             await self._collect_details(page, details)
+            missing = missing_optional_fields(details, OPTIONAL_DETAIL_FIELDS)
+            for field in missing:
+                self._missing_field_counts[field] += 1
+                logger.warning(
+                    "⚠️ Дрейф вёрстки: отсутствует необязательное поле %s "
+                    "на %s (счётчик=%d)",
+                    field,
+                    url,
+                    self._missing_field_counts[field],
+                )
+        except LayoutDriftError:
+            raise
         except Exception as e:
             logger.error(f"Ошибка при парсинге {url}: {e}")
             raise

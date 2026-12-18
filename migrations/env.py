@@ -13,7 +13,10 @@ from app.db.models import Base
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Не отключаем уже созданные логгеры приложения при программном запуске
+    # миграций (например, в тестах): иначе caplog и логи парсинга перестают
+    # получать записи после первого upgrade().
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

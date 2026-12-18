@@ -165,6 +165,9 @@ class ParsingLog(Base):
     vacancies_found = Column(Integer, default=0)
     status = Column(String, nullable=False)  # success, failed
     error = Column(String, nullable=True)
+    # Классификация сбоя для метрик/алертов: не парсим error-текст.
+    error_type = Column(String, nullable=True)  # код класса (LAYOUT_DRIFT_ERROR_TYPE)
+    selector = Column(String, nullable=True)  # ожидаемый селектор реестра
 
     __table_args__ = (
         Index('ix_parsing_log_window_started', 'window_index', 'started_at'),

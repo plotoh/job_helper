@@ -10,6 +10,7 @@
     ALERT_ZERO_RESPONSES_BY_HOUR=12
     ALERT_UNKNOWN_RATE=0.25
     ALERT_UNKNOWN_MIN_TOTAL=5
+    ALERT_LAYOUT_DRIFT_HOURS=24
 
 Запуск:
     python -m scripts.check_alerts
@@ -26,6 +27,7 @@ from sqlalchemy import select
 from app.db import AsyncSessionLocal
 from app.db import stats as db_stats
 from app.db.models import ResponseError
+from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, utc_now_naive
 
 MAX_PARSING_AGE_HOURS = float(os.environ.get("ALERT_MAX_PARSING_AGE_HOURS", "6"))
@@ -33,6 +35,7 @@ AUTH_STREAK = int(os.environ.get("ALERT_AUTH_STREAK", "3"))
 ZERO_BY_HOUR = int(os.environ.get("ALERT_ZERO_RESPONSES_BY_HOUR", "12"))
 UNKNOWN_RATE = float(os.environ.get("ALERT_UNKNOWN_RATE", "0.25"))
 UNKNOWN_MIN_TOTAL = int(os.environ.get("ALERT_UNKNOWN_MIN_TOTAL", "5"))
+LAYOUT_DRIFT_HOURS = float(os.environ.get("ALERT_LAYOUT_DRIFT_HOURS", "24"))
 
 
 async def _collect() -> tuple[list[dict], dict]:
@@ -56,9 +59,20 @@ async def _collect() -> tuple[list[dict], dict]:
             .limit(AUTH_STREAK)
         )).scalars().all()
 
+        layout_drift_since = now - timedelta(hours=LAYOUT_DRIFT_HOURS)
+        parsing_failures = await db_stats.parsing_failures_since(
+            session, layout_drift_since
+        )
+
     parsing_age = (
         max(0.0, (now - last_parsing).total_seconds()) if last_parsing else None
     )
+    layout_drift_events = db_stats.count_layout_drift(parsing_failures)
+    layout_drift_selectors = sorted({
+        selector or ""
+        for error_type, selector, _count in parsing_failures
+        if error_type == LAYOUT_DRIFT_ERROR_TYPE
+    })
     alerts: list[dict] = []
 
     if parsing_age is None:
@@ -72,6 +86,18 @@ async def _collect() -> tuple[list[dict], dict]:
             "message": (
                 f"Парсинг не запускался {parsing_age / 3600:.1f} ч "
                 f"(порог {MAX_PARSING_AGE_HOURS} ч)"
+            ),
+        })
+
+    if layout_drift_events:
+        selectors_text = ", ".join(
+            selector or "—" for selector in layout_drift_selectors
+        ) or "—"
+        alerts.append({
+            "code": "parsing_layout_drift",
+            "message": (
+                f"Дрейф вёрстки парсинга: {layout_drift_events} failed-записей "
+                f"за {LAYOUT_DRIFT_HOURS:g} ч (селекторы: {selectors_text})"
             ),
         })
 
@@ -114,6 +140,8 @@ async def _collect() -> tuple[list[dict], dict]:
         "responses_today_unknown_rate": round(unknown_ratio, 4),
         "response_errors_last_hour": errors_last_hour,
         "recent_error_types": list(recent_types),
+        "parsing_layout_drift_events": layout_drift_events,
+        "parsing_layout_drift_selectors": layout_drift_selectors,
     }
     return alerts, metrics
 

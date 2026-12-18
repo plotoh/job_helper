@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from app.db import (
 )
 from app.db.repositories.search_filter_repo import SearchFilterRepository
 from app.hh_client.detail_parser import HHVacancyDetailParser
+from app.hh_client.layout_drift import LayoutDriftError
 from app.hh_client.list_parser import HHVacancyListParser, ParsingBlockedError
 from app.hh_client.vacancy_filter import VacancyFilter
 from app.scoring.scorer import VacancyScorer
@@ -39,6 +41,13 @@ PARSING_WINDOWS = [
     (15, 0, 16, 0),
     (21, 0, 23, 0),
 ]
+
+
+@dataclass
+class _ParseDetailsResult:
+    successful: list[dict] = field(default_factory=list)
+    drift_errors: list[LayoutDriftError] = field(default_factory=list)
+    errors: list[Exception] = field(default_factory=list)
 
 
 class ParsingScheduler:
@@ -138,7 +147,7 @@ class ParsingScheduler:
                 f.write(f"{vac['title']} | {vac['url']}\n")
         logger.info(f"Appended {len(rejected)} rejected vacancies to {log_file}")
 
-    async def _parse_details(self, to_parse: list) -> list:
+    async def _parse_details(self, to_parse: list) -> _ParseDetailsResult:
         semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT)
 
         async def parse_one(vac):
@@ -155,13 +164,36 @@ class ParsingScheduler:
                         f"Vacancy {vac['id']} (\"{vac['title']}\") "
                         f"score: {vacancy_data['score']}, level: {vacancy_data['level']}"
                     )
-                    return vacancy_data
+                    return vacancy_data, None
+                except LayoutDriftError as e:
+                    logger.error(
+                        "🚨 Дрейф вёрстки при парсинге %s (%s): %s",
+                        vac['id'],
+                        vac['url'],
+                        e,
+                        exc_info=True,
+                    )
+                    return None, e
                 except Exception as e:
                     logger.error(f"❌ Ошибка парсинга {vac['id']}: {e}", exc_info=True)
-                    return None
+                    return None, e
 
         results = await asyncio.gather(*[parse_one(v) for v in to_parse])
-        return [r for r in results if r is not None]
+        outcome = _ParseDetailsResult()
+        for payload, error in results:
+            if error is None:
+                outcome.successful.append(payload)
+            elif isinstance(error, LayoutDriftError):
+                outcome.drift_errors.append(error)
+            else:
+                outcome.errors.append(error)
+        if not outcome.successful and (outcome.drift_errors or outcome.errors):
+            # Все вакансии страницы упали: пробрасываем ошибку, чтобы окно
+            # стало failed, а прогресс страницы не сдвинулся.
+            if outcome.drift_errors:
+                raise outcome.drift_errors[0]
+            raise outcome.errors[0]
+        return outcome
 
     async def _save_vacancies(self, successful: list) -> int:
         saved_this_page = 0
@@ -178,6 +210,99 @@ class ParsingScheduler:
         async with AsyncSessionLocal() as session:
             await ParsingProgressRepository(session).update_last_page(search_url, page)
 
+    async def _record_parsing_failure(
+        self,
+        *,
+        window_index: int | None,
+        started_at: datetime,
+        error: str,
+        error_type: str | None,
+        selector: str | None = None,
+        vacancies_found: int = 0,
+    ) -> None:
+        """Записать отдельный failed-исход (force_parse: window_index=None)."""
+        async with AsyncSessionLocal() as session:
+            session.add(
+                ParsingLog(
+                    window_index=window_index,
+                    started_at=started_at,
+                    finished_at=utc_now_naive(),
+                    status="failed",
+                    error=error,
+                    error_type=error_type,
+                    selector=selector,
+                    vacancies_found=vacancies_found,
+                )
+            )
+            await session.commit()
+
+    async def _record_drift_events(
+        self,
+        *,
+        window_index: int | None,
+        started_at: datetime,
+        errors: list[LayoutDriftError],
+    ) -> None:
+        """Зафиксировать дрейф отдельных вакансий даже на частично успешной странице."""
+        if not errors:
+            return
+        async with AsyncSessionLocal() as session:
+            session.add_all([
+                ParsingLog(
+                    window_index=window_index,
+                    started_at=started_at,
+                    finished_at=utc_now_naive(),
+                    status="failed",
+                    error=str(e),
+                    error_type=e.error_type,
+                    selector=e.selector,
+                    vacancies_found=0,
+                )
+                for e in errors
+            ])
+            await session.commit()
+
+    def _log_missing_optional_fields_summary(self, scope: str) -> None:
+        counts = getattr(self.detail_parser, "missing_field_counts", None)
+        if isinstance(counts, dict) and counts:
+            logger.warning(
+                "%s: счётчик отсутствующих необязательных полей (за процесс): %s",
+                scope,
+                counts,
+            )
+
+    async def _mark_parsing_failed(
+        self,
+        log_id: int,
+        *,
+        error: str,
+        error_type: str | None = None,
+        selector: str | None = None,
+        vacancies_found: int | None = None,
+    ) -> None:
+        async with AsyncSessionLocal() as session:
+            stmt = select(ParsingLog).where(ParsingLog.id == log_id)
+            result = await session.execute(stmt)
+            log_entry_db = result.scalar_one()
+            log_entry_db.finished_at = utc_now_naive()
+            log_entry_db.status = 'failed'
+            log_entry_db.error = error
+            log_entry_db.error_type = error_type
+            log_entry_db.selector = selector
+            if vacancies_found is not None:
+                log_entry_db.vacancies_found = vacancies_found
+            await session.commit()
+
+    async def _mark_parsing_success(self, log_id: int, total_saved: int) -> None:
+        async with AsyncSessionLocal() as session:
+            stmt = select(ParsingLog).where(ParsingLog.id == log_id)
+            result = await session.execute(stmt)
+            log_entry_db = result.scalar_one()
+            log_entry_db.finished_at = utc_now_naive()
+            log_entry_db.vacancies_found = total_saved
+            log_entry_db.status = 'success'
+            await session.commit()
+
     @staticmethod
     def _seconds_until_next_check(now: datetime) -> float:
         """Секунды от `now` до завтрашних 00:05 МСК (пересчитывать при каждом вызове)."""
@@ -191,7 +316,8 @@ class ParsingScheduler:
 
     async def force_parse(self, pages: int = 3):
         """
-        Принудительный парсинг вне расписания (без создания лога окна).
+        Принудительный парсинг вне расписания: без лога окна, но сбои
+        фиксируются в ParsingLog (window_index=None) для метрик/алертов.
         """
         logger.info(f"🚀 Принудительный парсинг {pages} страниц")
         if self._cooldown_active():
@@ -200,6 +326,7 @@ class ParsingScheduler:
                 self._block_cooldown_until,
             )
             return
+        started_at = utc_now_naive()
         total_saved = 0
         try:
             search_url = await self._get_active_search_url()
@@ -217,26 +344,54 @@ class ParsingScheduler:
                     logger.info(f"Нет вакансий на странице {page}, остановка")
                     break
 
-                # Общий пайплайн страницы, но без сохранения rejected
-                # и без записи в parsing_log (force_parse — вне окна).
+                # Общий пайплайн страницы, но без сохранения rejected.
                 all_vacancies = self._categorize(vacancies_list)
                 to_parse = [v for v in all_vacancies if v['category'] != 'reject']
                 if not to_parse:
                     continue
 
-                successful = await self._parse_details(to_parse)
-                saved_this_page = await self._save_vacancies(successful)
+                outcome = await self._parse_details(to_parse)
+                await self._record_drift_events(
+                    window_index=None,
+                    started_at=started_at,
+                    errors=outcome.drift_errors,
+                )
+                saved_this_page = await self._save_vacancies(outcome.successful)
                 await self._update_progress(search_url, page)
                 total_saved += saved_this_page
                 logger.info(f"Принудительно: страница {page} сохранено {saved_this_page} вакансий")
 
             self._reset_block_cooldown()
             logger.info(f"✅ Принудительный парсинг завершён, сохранено {total_saved} вакансий")
+        except LayoutDriftError as e:
+            logger.error(
+                "🚨 ALERT дрейф вёрстки: принудительный парсинг остановлен: %s "
+                "(selector=%s)",
+                e,
+                e.selector,
+            )
+            await self._record_parsing_failure(
+                window_index=None,
+                started_at=started_at,
+                error=str(e),
+                error_type=e.error_type,
+                selector=e.selector,
+                vacancies_found=total_saved,
+            )
         except ParsingBlockedError as e:
             logger.error(f"⛔ Принудительный парсинг остановлен: {e}")
             self._enter_block_cooldown(e.kind)
+            await self._record_parsing_failure(
+                window_index=None,
+                started_at=started_at,
+                error=str(e),
+                error_type=e.kind,
+                vacancies_found=total_saved,
+            )
         except Exception as e:
             logger.exception(f"Ошибка при принудительном парсинге: {e}")
+        finally:
+            self._log_missing_optional_fields_summary("Force parse")
 
     async def run(self):
         try:
@@ -389,8 +544,13 @@ class ParsingScheduler:
                     logger.info("No non-rejected vacancies to parse on this page.")
                     continue
 
-                successful = await self._parse_details(to_parse)
-                saved_this_page = await self._save_vacancies(successful)
+                outcome = await self._parse_details(to_parse)
+                await self._record_drift_events(
+                    window_index=window_idx,
+                    started_at=start_time_naive,
+                    errors=outcome.drift_errors,
+                )
+                saved_this_page = await self._save_vacancies(outcome.successful)
                 logger.info(f"Page {next_page}: saved {saved_this_page} new vacancies")
                 total_saved += saved_this_page
 
@@ -398,39 +558,45 @@ class ParsingScheduler:
                 pages_processed += 1
 
             # Обновляем лог
-            async with AsyncSessionLocal() as session:
-                stmt = select(ParsingLog).where(ParsingLog.id == log_id)
-                result = await session.execute(stmt)
-                log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = utc_now_naive()
-                log_entry_db.vacancies_found = total_saved
-                log_entry_db.status = 'success'
-                await session.commit()
+            await self._mark_parsing_success(log_id, total_saved)
             self._reset_block_cooldown()
             logger.info(f"Window {window_idx} completed. Total saved: {total_saved}")
+
+        except LayoutDriftError as e:
+            logger.error(
+                "🚨 ALERT дрейф вёрстки: окно %s остановлено: %s (selector=%s)",
+                window_idx,
+                e,
+                e.selector,
+            )
+            await self._mark_parsing_failed(
+                log_id,
+                error=str(e),
+                error_type=e.error_type,
+                selector=e.selector,
+                vacancies_found=total_saved,
+            )
 
         except ParsingBlockedError as e:
             logger.error(f"⛔ Parsing blocked for window {window_idx}: {e}")
             self._enter_block_cooldown(e.kind)
-            async with AsyncSessionLocal() as session:
-                stmt = select(ParsingLog).where(ParsingLog.id == log_id)
-                result = await session.execute(stmt)
-                log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = utc_now_naive()
-                log_entry_db.status = 'failed'
-                log_entry_db.error = str(e)
-                await session.commit()
+            await self._mark_parsing_failed(
+                log_id,
+                error=str(e),
+                error_type=e.kind,
+                vacancies_found=total_saved,
+            )
 
         except Exception as e:
             logger.exception(f"Parsing failed for window {window_idx}")
-            async with AsyncSessionLocal() as session:
-                stmt = select(ParsingLog).where(ParsingLog.id == log_id)
-                result = await session.execute(stmt)
-                log_entry_db = result.scalar_one()
-                log_entry_db.finished_at = utc_now_naive()
-                log_entry_db.status = 'failed'
-                log_entry_db.error = str(e)
-                await session.commit()
+            await self._mark_parsing_failed(
+                log_id,
+                error=str(e),
+                error_type="exception",
+                vacancies_found=total_saved,
+            )
+        finally:
+            self._log_missing_optional_fields_summary(f"Window {window_idx}")
 
     async def stop(self):
         self.stop_event.set()

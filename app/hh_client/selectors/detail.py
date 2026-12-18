@@ -2,8 +2,9 @@
 """Селекторы и текстовые маркеры страницы вакансии hh.ru."""
 from app.hh_client.selectors.base import Selector, SelectorList
 
+PRIMARY_TITLE_SELECTOR: Selector = '[data-qa="vacancy-title"]'
 TITLE_SELECTORS: SelectorList = [
-    '[data-qa="vacancy-title"]',
+    PRIMARY_TITLE_SELECTOR,
     'h1[data-qa="vacancy-title"]',
     'h1.bloko-header-section-1',
     'h1',

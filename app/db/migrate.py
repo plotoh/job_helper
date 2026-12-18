@@ -6,10 +6,11 @@
   * БД уже под Alembic                    → `alembic upgrade head`;
   * БД, созданная старым `create_all` в   → штамп baseline (0001) + upgrade;
     снимке схемы 0001 (нет updated_at,
-    колонок профилей 0005 и индексов 0003);
+    колонок профилей 0005, полей дрейфа
+    0006 и индексов 0003);
   * БД, созданная `create_all` актуаль-   → штамп head + upgrade (no-op):
     ными моделями (есть updated_at,
-    колонки профилей и все индексы 0003);
+    колонки профилей/0006 и все индексы 0003);
   * всё остальное (частичная схема)       → RuntimeError, ручная проверка.
 """
 import asyncio
@@ -54,6 +55,10 @@ def classify_schema(
 
     Возвращает (action, detail): action — "empty" | "already_versioned" |
     "baseline" | "head" | "partial".
+
+    "baseline" — снимок 0001 (нет accounts.updated_at, полей 0005/0006 и
+    индексов 0003); "head" — все колонки актуальных моделей (включая
+    parsing_log.error_type/selector из 0006) и все 5 индексов 0003.
     """
     if not tables:
         return "empty", "таблиц нет"
@@ -83,6 +88,7 @@ def classify_schema(
     baseline_columns["accounts"].difference_update(
         {"updated_at", "profile_version", "profile_fingerprint"}
     )
+    baseline_columns["parsing_log"].difference_update({"error_type", "selector"})
     baseline_missing = [
         f"{table}.{column}"
         for table, cols in baseline_columns.items()
