@@ -30,9 +30,9 @@
    docker exec -it hhparser_db psql -U user -d hhparser -c "SELECT version_num FROM alembic_version;"
    ```
 
-   Ожидается `0007_migrate_auth_to_auth_required`.
+   Ожидается `0007_auth_required`.
 
-## Что делает миграция `0007_migrate_auth_to_auth_required`
+## Что делает миграция `0007_auth_required`
 
 Мигрирует старые значения `error_type='auth'` в `error_type='auth_required'`
 в таблице `response_errors` для единого канонического enum `error_type`:

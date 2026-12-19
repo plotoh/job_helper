@@ -92,4 +92,4 @@ def test_managed_indexes_match_0003_revision():
 
 def test_single_head_revision():
     heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
-    assert heads == ["0007_migrate_auth_to_auth_required"]
+    assert heads == ["0007_auth_required"]

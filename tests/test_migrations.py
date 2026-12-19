@@ -61,7 +61,7 @@ def test_0006_adds_nullable_parsing_log_drift_columns(monkeypatch):
 
 
 def test_0007_migrates_auth_to_auth_required(monkeypatch):
-    migration_path = Path("migrations/versions/0007_migrate_auth_to_auth_required.py")
+    migration_path = Path("migrations/versions/0007_auth_required.py")
     spec = importlib.util.spec_from_file_location("migration_0007", migration_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

@@ -1,6 +1,6 @@
 """миграция auth -> auth_required в response_errors
 
-Revision ID: 0007_migrate_auth_to_auth_required
+Revision ID: 0007_auth_required
 Revises: 0006_parsing_log_drift
 Create Date: 2026-12-18
 
@@ -12,7 +12,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "0007_migrate_auth_to_auth_required"
+revision: str = "0007_auth_required"
 down_revision: Union[str, None] = "0006_parsing_log_drift"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
