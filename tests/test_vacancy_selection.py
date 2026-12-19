@@ -75,6 +75,21 @@ async def test_terminal_status_blocks_forever(session):
     assert result is None
 
 
+async def test_unconfirmed_blocks_vacancy_for_all_accounts(session):
+    """unconfirmed блокирует вакансию для всех аккаунтов до ручного разбора."""
+    account, vacancy = await _seed(session)
+    other = Account(id=2, tg_username="other", resume_id="res2")
+    session.add(other)
+    await session.commit()
+    await _add_response(session, account, vacancy, "unconfirmed", minutes_ago=5)
+
+    for account_id in (account.id, other.id):
+        result = await VacancyRepository(session).get_random_unresponded(
+            account_id, include_junior=True, include_senior=True
+        )
+        assert result is None
+
+
 async def test_freshness_boundaries(session):
     """Возраст вакансии → шкала свежести (границы с запасом в минуту)."""
     now = utc_now_naive()

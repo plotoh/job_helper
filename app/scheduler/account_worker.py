@@ -261,6 +261,24 @@ class AccountWorker:
         now = msk_now()
 
         # ============================================================
+        # Пауза авторизации/ручная остановка (status='paused' без срока):
+        # не выбираем вакансии и не отправляем отклики, пока cookies не
+        # обновятся (или статус не сменится на active вручную).
+        # ============================================================
+        if state_status == 'paused' and not state_pause_until:
+            if not self.auth_paused:
+                self.auth_paused = True
+                self._auth_pause_cookie_digest = cookie_file_digest(
+                    self.cookie_file
+                )
+                self.log.warning(
+                    "🛑 Аккаунт на паузе без срока — отклики приостановлены "
+                    "до обновления cookies или ручного возобновления"
+                )
+            await self._handle_auth_pause()
+            return
+
+        # ============================================================
         # Проверка дневного лимита (вне сессии)
         # ============================================================
         if done_count >= daily_limit:
@@ -393,6 +411,7 @@ class AccountWorker:
             "auth_required": "🔐",
             "vacancy_archived": "📦",
             "outcome_unknown": "❔",
+            "unconfirmed": "❓",
             "pending": "🔁",
         }.get(status, "❓")
 
@@ -488,8 +507,8 @@ class AccountWorker:
         self.auth_paused = True
         self._auth_pause_cookie_digest = cookie_file_digest(self.cookie_file)
         self.log.critical(
-            "🛑 Авторизация не определяется 3 раза подряд — отклики аккаунта "
-            "остановлены. Обновите %s (подхватится автоматически) "
+            "🛑 Пауза авторизации: отклики аккаунта остановлены. "
+            "Обновите %s (подхватится автоматически) "
             "или нажмите «Обычный режим» в UI.", self.cookie_file
         )
 
@@ -707,10 +726,18 @@ class AccountWorker:
             await self._log_response(v_id, v_title, v_url, status_value,
                                      'требуется авторизация hh.ru')
             self.auth_failures += 1
-            if self.auth_failures >= 3:
-                # Пауза не поможет: cookies не станут валидными сами.
-                # Останавливаем аккаунт до ручного обновления cookies.
-                await self._stop_for_auth_review()
+            # auth_required сразу переводит аккаунт в паузу авторизации:
+            # cookies не станут валидными сами, нужна ручная проверка.
+            await self._stop_for_auth_review()
+            return
+
+        if status_value == ResponseStatus.UNCONFIRMED.value:
+            self.log.warning(
+                f"❓ вакансия {v_id}: отклик не подтверждён — "
+                "вакансия заблокирована для всех до ручного разбора"
+            )
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'отклик не подтверждён, требуется ручной разбор')
             return
 
         if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:

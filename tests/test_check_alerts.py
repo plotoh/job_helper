@@ -101,7 +101,7 @@ async def test_auth_streak(alerts_factory):
             session.add(
                 ResponseError(
                     account_id=1, vacancy_id="v1",
-                    error_text="auth", error_type="auth",
+                    error_text="auth_required", error_type="auth_required",
                     created_at=now - timedelta(minutes=i + 1),
                 )
             )
@@ -109,7 +109,9 @@ async def test_auth_streak(alerts_factory):
 
     alerts, metrics = await _collect()
     assert _codes(alerts) == {"auth_required_streak"}
-    assert metrics["recent_error_types"] == ["auth", "auth", "auth"]
+    assert metrics["recent_error_types"] == [
+        "auth_required", "auth_required", "auth_required"
+    ]
 
 
 def _seed_fresh_parsing(session, now):
@@ -121,6 +123,41 @@ def _seed_fresh_parsing(session, now):
             status="success",
         )
     )
+
+
+async def test_unconfirmed_separate_from_auth_streak_and_error_metrics(
+    alerts_factory,
+):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+    async with alerts_factory() as session:
+        _seed_fresh_parsing(session, now)
+        session.add(Account(id=1, tg_username="tester", resume_id="r"))
+        session.add(
+            AccountVacancy(
+                account_id=1, hh_id="ok1", responded=True,
+                response_status="success",
+                response_date=day_start + timedelta(hours=2),
+            )
+        )
+        for i in range(3):
+            session.add(
+                ResponseError(
+                    account_id=1, vacancy_id="v1",
+                    error_text="unconfirmed", error_type="unconfirmed",
+                    created_at=now - timedelta(minutes=i + 1),
+                )
+            )
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert "auth_required_streak" not in _codes(alerts)
+    assert "outcome_unknown_rate" not in _codes(alerts)
+    assert metrics["recent_error_types"] == []
+    assert metrics["response_errors_last_hour"] == 0
+    assert metrics["unconfirmed_today"] == 3
 
 
 async def test_outcome_unknown_rate_alert(alerts_factory):

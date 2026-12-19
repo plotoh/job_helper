@@ -33,6 +33,7 @@ from app.hh_client.response_states import (
     is_test_modal,
     is_vacancy_archived,
     probe_auth_state,
+    verify_post_click_outcome,
 )
 from app.hh_client.response_status import ResponseStatus
 from app.hh_client.selectors.detail import PRIMARY_TITLE_SELECTOR
@@ -48,12 +49,22 @@ def load_fixture(name: str) -> str:
 class FixturePage:
     """Обёртка над реальной страницей Chromium: goto подставляет фикстуру вместо сети."""
 
-    def __init__(self, page, html: str):
+    def __init__(self, page, html: str, reload_htmls: list[str] | None = None):
         self._page = page
         self._html = html
+        self._reload_htmls = list(reload_htmls or [])
+        self._current_html = html
 
     async def goto(self, url: str, **kwargs):
-        await self._page.set_content(self._html, wait_until="domcontentloaded")
+        self._current_html = self._html
+        await self._page.set_content(self._current_html, wait_until="domcontentloaded")
+        return None
+
+    async def reload(self, **kwargs):
+        """Перезагрузка: следующая фикстура из очереди (или та же страница)."""
+        if self._reload_htmls:
+            self._current_html = self._reload_htmls.pop(0)
+        await self._page.set_content(self._current_html, wait_until="domcontentloaded")
         return None
 
     def __getattr__(self, name):
@@ -63,10 +74,18 @@ class FixturePage:
 class FixtureContext:
     """Контекст, отдающий страницу с фикстурой (без выхода в сеть)."""
 
-    def __init__(self, browser, fixture_name: str):
+    def __init__(
+        self,
+        browser,
+        fixture_name: str,
+        reload_fixtures: list[str] | None = None,
+    ):
         self._browser = browser
         self._fixture_name = fixture_name
         self._html = load_fixture(fixture_name)
+        self._reload_htmls = [
+            load_fixture(name) for name in (reload_fixtures or [])
+        ]
         self._context = None
         self._raw_page = None
         self._page = None
@@ -75,7 +94,9 @@ class FixtureContext:
         if self._page is None:
             self._context = await self._browser.new_context()
             self._raw_page = await self._context.new_page()
-            self._page = FixturePage(self._raw_page, self._html)
+            self._page = FixturePage(
+                self._raw_page, self._html, self._reload_htmls
+            )
         return self._page
 
     async def close(self):
@@ -398,3 +419,140 @@ async def test_response_service_statuses(
         )
 
         assert result.status == expected_status
+
+
+# === POST-CLICK VERIFICATION & CLASSIFICATION ===
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fixture_name,expected_status",
+    [
+        ("success", ResponseStatus.SUCCESS),
+        ("letter_field", ResponseStatus.SUCCESS),
+        ("already_responded", ResponseStatus.ALREADY_RESPONDED),
+        ("test_modal", ResponseStatus.TEST_REQUIRED),
+        ("guest", ResponseStatus.AUTH_REQUIRED),
+        ("archived", ResponseStatus.ARCHIVED),
+        ("error", ResponseStatus.FAILED),
+        ("response_button", ResponseStatus.UNCONFIRMED),
+    ],
+)
+async def test_verify_post_click_outcome(
+    browser, service, fixture_name, expected_status
+):
+    """Верификация перезагрузкой различает все исходы и не выдаёт неопределённость за успех."""
+    async with fixture_page(browser, fixture_name) as page:
+        assert (
+            await verify_post_click_outcome(service, page) == expected_status
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fixture_name,reload_fixtures,expected_status",
+    [
+        ("response_button", ["success"], ResponseStatus.SUCCESS),
+        ("response_button", ["already_responded"], ResponseStatus.ALREADY_RESPONDED),
+        ("response_button", [], ResponseStatus.UNCONFIRMED),
+    ],
+)
+async def test_response_service_post_click_verification(
+    browser, service, monkeypatch, tmp_path,
+    fixture_name, reload_fixtures, expected_status,
+):
+    """После клика сервис перезагружает вакансию и классифицирует фактический исход."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        "app.hh_client.hh_response.POST_CLICK_WAIT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "app.hh_client.hh_response.POLL_INTERVAL_SECONDS", 0.05
+    )
+
+    async with FixtureContext(
+        browser, fixture_name, reload_fixtures=reload_fixtures
+    ) as context:
+        result = await service.respond_to_vacancy(
+            "https://hh.ru/vacancy/1", "resume-1", "Тест", context
+        )
+
+    assert result.status == expected_status
+
+
+@pytest.mark.asyncio
+async def test_auth_required_on_fixture_pauses_account_through_worker(
+    browser, mocker, monkeypatch, tmp_path
+):
+    """Реальный Chromium-отклик на guest-фикстуре → auth_required → пауза авторизации."""
+    from datetime import date
+
+    from app.config import settings
+    from app.scheduler.account_worker import AccountWorker
+
+    class _FakeSession:
+        def __init__(self, mock):
+            self.mock = mock
+
+        async def __aenter__(self):
+            return self.mock
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    session = mocker.AsyncMock()
+    monkeypatch.setattr(
+        "app.scheduler.account_worker.AsyncSessionLocal",
+        lambda: _FakeSession(session),
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.setup_account_logger",
+        return_value=mocker.Mock(),
+    )
+    mocker.patch.object(AccountWorker, "_apply_settings")
+
+    account = mocker.Mock()
+    account.id = 1
+    account.resume_id = "resume-1"
+    account.tg_username = "user"
+    account.is_enabled = True
+
+    vacancy = mocker.Mock(
+        hh_id="1", url="https://hh.ru/vacancy/1", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+    state_repo.increment_done.return_value = 1
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+
+    async with FixtureContext(browser, "guest") as context:
+        worker = AccountWorker(
+            account=account,
+            browser_context=context,
+            template="Hello {vacancy_name}",
+        )
+        worker.cfg = {"include_junior": True, "include_senior": True}
+        worker.cookie_file = tmp_path / "user.txt"
+        mocker.patch.object(worker, "_log_response", mocker.AsyncMock())
+
+        await worker._do_response(10, date.today())
+
+    assert worker.auth_paused is True
+    assert state_repo.update_status.await_args.args[2] == "paused"
+    final = [
+        call for call in vac_repo.mark_responded.await_args_list
+        if call.kwargs.get("status") != "pending"
+    ]
+    assert final[-1].kwargs["status"] == ResponseStatus.AUTH_REQUIRED.value

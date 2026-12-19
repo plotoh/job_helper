@@ -106,13 +106,22 @@ async def test_errors_since_counts_null_error_type(
         test_account.id, test_vacancy.hh_id, "unknown", "outcome_unknown"
     )
     await repo.add(
-        test_account.id, test_vacancy.hh_id, "auth", "auth_unknown"
+        test_account.id, test_vacancy.hh_id, "auth_required", "auth_unknown"
+    )
+    await repo.add(
+        test_account.id, test_vacancy.hh_id, "unconfirmed", "unconfirmed"
     )
 
     since = datetime(2020, 1, 1)
+    # unconfirmed не входит в ошибки доли ошибок (отдельная метрика/счётчик).
     assert await errors_since(session, since) == 2
     assert await errors_since(session, since, error_type="outcome_unknown") == 1
     assert await errors_since(session, since, error_type="auth_unknown") == 1
+    assert await errors_since(session, since, error_type="unconfirmed") == 1
+
+    from app.db.stats import unconfirmed_count_since
+
+    assert await unconfirmed_count_since(session, since) == 1
 
 
 async def test_mark_completed(session: AsyncSession, test_account):

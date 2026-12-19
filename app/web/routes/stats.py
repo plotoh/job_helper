@@ -35,6 +35,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         session, start_of_day
     )
     errors_today_total = await db_stats.errors_since(session, start_of_day)
+    unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     parsing_failures_today = await db_stats.parsing_failures_since(
         session, start_of_day
     )
@@ -49,8 +50,8 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
     for acc in accounts:
         acc_id = int(acc.id)  # legacy Column-модель: id типизирован как Column[int]
         state = states.get(acc_id)
-        resp_acc, unknown_acc, tests_acc = db_stats.responses_for_account(
-            response_counts, acc_id
+        resp_acc, unknown_acc, unconfirmed_acc, tests_acc = (
+            db_stats.responses_for_account(response_counts, acc_id)
         )
         accounts_data.append({
             "id": acc.id,
@@ -67,6 +68,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
             "manual_override": bool(state.manual_override) if state else False,
             "responses_today": resp_acc,
             "unknown_today": unknown_acc,
+            "unconfirmed_today": unconfirmed_acc,
             "tests_today": tests_acc,
             "errors_today": error_counts.get(acc_id, 0),
         })
@@ -77,6 +79,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         "accounts_total": total_accounts,
         "responses_today": responses_success,
         "unknown_today": responses_unknown,
+        "unconfirmed_today": unconfirmed_today,
         "unknown_rate_today": round(
             db_stats.unknown_rate(responses_success, responses_unknown), 4
         ),
@@ -139,6 +142,7 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         session, start_of_day
     )
     errors_last_hour = await db_stats.errors_since(session, hour_ago)
+    unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     auth_errors_last_hour = await db_stats.errors_since(
         session, hour_ago, error_type="auth_required"
     )
@@ -161,6 +165,8 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         "# TYPE hhparser_responses_today gauge",
         f'hhparser_responses_today{{outcome="success"}} {responses_success}',
         f'hhparser_responses_today{{outcome="unknown"}} {responses_unknown}',
+        "# TYPE hhparser_unconfirmed_today gauge",
+        f"hhparser_unconfirmed_today {unconfirmed_today}",
         "# TYPE hhparser_outcome_unknown_rate_today gauge",
         "hhparser_outcome_unknown_rate_today "
         f"{db_stats.unknown_rate(responses_success, responses_unknown):.4f}",

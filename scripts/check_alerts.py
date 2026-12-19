@@ -52,9 +52,13 @@ async def _collect() -> tuple[list[dict], dict]:
         )
 
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
+        unconfirmed_today = await db_stats.unconfirmed_count_since(
+            session, start_of_day
+        )
 
         recent_types = (await session.execute(
             select(ResponseError.error_type)
+            .where(db_stats.NOT_UNKNOWN_ERROR)
             .order_by(ResponseError.created_at.desc())
             .limit(AUTH_STREAK)
         )).scalars().all()
@@ -139,6 +143,7 @@ async def _collect() -> tuple[list[dict], dict]:
         "responses_today_unknown": responses_unknown,
         "responses_today_unknown_rate": round(unknown_ratio, 4),
         "response_errors_last_hour": errors_last_hour,
+        "unconfirmed_today": unconfirmed_today,
         "recent_error_types": list(recent_types),
         "parsing_layout_drift_events": layout_drift_events,
         "parsing_layout_drift_selectors": layout_drift_selectors,

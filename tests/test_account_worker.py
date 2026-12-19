@@ -107,8 +107,11 @@ async def test_do_response_writes_single_final_status(
     if counted:
         state_repo.increment_done.assert_awaited_once()
         vac_repo.increment_used_count.assert_awaited_once()
-    elif status == ResponseStatus.OUTCOME_UNKNOWN.value:
-        # Исход неизвестен: квоту расходуем, вакансию для других не закрываем.
+    elif status in (
+        ResponseStatus.OUTCOME_UNKNOWN.value,
+        ResponseStatus.UNCONFIRMED.value,
+    ):
+        # Исход неизвестен/не подтверждён: квоту расходуем, вакансию для других не закрываем.
         state_repo.increment_done.assert_awaited_once()
         vac_repo.increment_used_count.assert_not_called()
     else:
@@ -519,3 +522,98 @@ async def test_midnight_rollover_keeps_iteration_day(worker, mocker, fake_sessio
 
     assert state_repo.get_for_today.await_args.args[1] == date(2027, 1, 1)
     assert do_response.await_args.args == (10, date(2027, 1, 1))
+
+
+async def test_auth_required_pauses_account_immediately(worker, mocker, fake_session):
+    """auth_required сразу переводит аккаунт в паузу авторизации, не ждёт серии."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(status=ResponseStatus.AUTH_REQUIRED)
+    )
+
+    await worker._do_response(10, date.today())
+
+    assert worker.auth_paused is True
+    assert state_repo.update_status.await_args.args[2] == "paused"
+    assert state_repo.update_status.await_args.kwargs == {"pause_until": None}
+    err_repo.add.assert_awaited_once()
+    assert err_repo.add.await_args.kwargs["error_type"] == "auth_required"
+
+
+async def test_unconfirmed_records_error_and_spends_quota(worker, mocker, fake_session):
+    """unconfirmed: терминальный статус, лимит списан, ошибка unconfirmed записана."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+    state_repo.increment_done.return_value = 5
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+    log = mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(status=ResponseStatus.UNCONFIRMED)
+    )
+
+    await worker._do_response(10, date.today())
+
+    state_repo.increment_done.assert_awaited_once()
+    vac_repo.increment_used_count.assert_not_called()
+    err_repo.add.assert_awaited_once()
+    assert err_repo.add.await_args.kwargs["error_type"] == "unconfirmed"
+    assert vac_repo.mark_responded.await_args.kwargs["status"] == "unconfirmed"
+    assert log.await_args.args[3] == "unconfirmed"
+
+
+async def test_paused_without_pause_until_skips_selection_and_sending(
+    worker, mocker, fake_session
+):
+    """Рестарт с auth-паузой (paused без pause_until) не выбирает вакансию."""
+    state = mocker.Mock(
+        daily_limit=10,
+        done_count=0,
+        status="paused",
+        pauses=[],
+        manual_override=False,
+        pause_until=None,
+    )
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = state
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    handle = mocker.patch.object(worker, "_handle_auth_pause", AsyncMock())
+    send = mocker.patch.object(worker, "_do_response", AsyncMock())
+
+    worker.auth_paused = False
+    await worker._run_iteration()
+
+    assert worker.auth_paused is True
+    handle.assert_awaited_once()
+    send.assert_not_awaited()

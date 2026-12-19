@@ -43,6 +43,9 @@ async def _collect() -> dict:
         auth_errors_last_hour = await db_stats.errors_since(
             session, hour_ago, error_type="auth_required"
         )
+        unconfirmed_today = await db_stats.unconfirmed_count_since(
+            session, start_of_day
+        )
         last_parsing = await db_stats.last_parsing_at(session)
 
     return {
@@ -54,6 +57,7 @@ async def _collect() -> dict:
             "unknown": responses_unknown,
         },
         "response_errors_last_hour": errors_last_hour,
+        "unconfirmed_today": unconfirmed_today,
         "auth_errors_last_hour": auth_errors_last_hour,
         "last_parsing_at_utc": last_parsing.isoformat() if last_parsing else None,
         "last_parsing_age_seconds": (

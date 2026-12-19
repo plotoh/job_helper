@@ -395,6 +395,10 @@ def test_0007_migrates_auth_to_auth_required_in_response_errors(alembic_cfg):
         "INSERT INTO response_errors (account_id, vacancy_id, error_text, error_type) "
         "VALUES (1, 'v1', 'other error', 'response_failed')"
     ))
+    asyncio.run(_execute(
+        "INSERT INTO response_errors (account_id, vacancy_id, error_text, error_type) "
+        "VALUES (1, 'v1', 'legacy unknown', 'outcome_unknown')"
+    ))
 
     command.upgrade(alembic_cfg, "head")
 
@@ -409,6 +413,10 @@ def test_0007_migrates_auth_to_auth_required_in_response_errors(alembic_cfg):
         "SELECT count(*) FROM response_errors WHERE error_type = 'response_failed'"
     ))
     assert int(response_failed_count) == 1
+    legacy_unknown_count = asyncio.run(_scalar(
+        "SELECT count(*) FROM response_errors WHERE error_type = 'outcome_unknown'"
+    ))
+    assert int(legacy_unknown_count) == 1
 
     auth_count = asyncio.run(_scalar(
         "SELECT count(*) FROM response_errors WHERE error_type = 'auth'"

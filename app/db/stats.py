@@ -7,7 +7,7 @@
 from datetime import date, datetime
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -26,8 +26,10 @@ from app.hh_client.response_status import SUCCESS_STATUSES
 # NULL-типы тоже ошибки, поэтому нужен is_(None), а не просто !=.
 NOT_UNKNOWN_ERROR = or_(
     ResponseError.error_type.is_(None),
-    ResponseError.error_type != "outcome_unknown",
-    ResponseError.error_type != "unconfirmed",
+    and_(
+        ResponseError.error_type != "outcome_unknown",
+        ResponseError.error_type != "unconfirmed",
+    ),
 )
 
 _UNKNOWN_STATUS = "outcome_unknown"
@@ -83,7 +85,7 @@ async def responses_today(
 async def errors_since(
     session: AsyncSession, since: datetime, *, error_type: Optional[str] = None
 ) -> int:
-    """Ошибки с since; без error_type — все, кроме outcome_unknown."""
+    """Ошибки с since; без error_type — все, кроме outcome_unknown/unconfirmed."""
     conditions = [ResponseError.created_at >= since]
     if error_type is None:
         conditions.append(NOT_UNKNOWN_ERROR)

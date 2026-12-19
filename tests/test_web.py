@@ -135,6 +135,7 @@ async def test_stats_and_metrics(client, web_factory):
             [
                 Vacancy(hh_id="v1", title="Python", url="u1", is_actual=True, created_at=now),
                 Vacancy(hh_id="v2", title="Java", url="u2", is_actual=True, created_at=now),
+                Vacancy(hh_id="v3", title="Go", url="u3", is_actual=True, created_at=now),
                 AccountVacancy(
                     account_id=1, hh_id="v1", responded=True,
                     response_status="success", response_date=now,
@@ -143,13 +144,21 @@ async def test_stats_and_metrics(client, web_factory):
                     account_id=1, hh_id="v2", responded=True,
                     response_status="outcome_unknown", response_date=now,
                 ),
+                AccountVacancy(
+                    account_id=1, hh_id="v3", responded=True,
+                    response_status="unconfirmed", response_date=now,
+                ),
                 ResponseError(
                     account_id=1, vacancy_id="v1",
                     error_text="unknown", error_type="outcome_unknown", created_at=now,
                 ),
                 ResponseError(
                     account_id=1, vacancy_id="v1",
-                    error_text="auth", error_type="auth", created_at=now,
+                    error_text="unconfirmed", error_type="unconfirmed", created_at=now,
+                ),
+                ResponseError(
+                    account_id=1, vacancy_id="v1",
+                    error_text="auth_required", error_type="auth_required", created_at=now,
                 ),
             ]
         )
@@ -158,17 +167,20 @@ async def test_stats_and_metrics(client, web_factory):
     stats = client.get("/api/stats").json()
     assert stats["responses_today"] == 1
     assert stats["unknown_today"] == 1
-    # outcome_unknown НЕ входит в ошибки: только auth
+    assert stats["unconfirmed_today"] == 1
+    # outcome_unknown/unconfirmed НЕ входят в ошибки: только auth_required
     assert stats["errors_today"] == 1
     acc = stats["accounts"][0]
     assert acc["done"] == 5
     assert acc["unknown_today"] == 1
+    assert acc["unconfirmed_today"] == 1
     assert acc["errors_today"] == 1
 
     metrics = client.get("/metrics").text
     assert "hhparser_accounts_total 1" in metrics
     assert 'hhparser_responses_today{outcome="success"} 1' in metrics
     assert 'hhparser_responses_today{outcome="unknown"} 1' in metrics
+    assert "hhparser_unconfirmed_today 1" in metrics
     assert "hhparser_auth_errors_last_hour 1" in metrics
     assert "hhparser_last_parsing_age_seconds -1" in metrics  # parsing_log пуст
 

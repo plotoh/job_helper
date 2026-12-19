@@ -7,6 +7,8 @@ import logging
 from typing import TYPE_CHECKING
 
 from app.hh_client import page_utils
+from app.hh_client.response_errors import status_from_error_code
+from app.hh_client.response_status import ResponseStatus
 from app.hh_client.selectors.base import text_pattern_selector
 from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 from app.hh_client.selectors.response import (
@@ -261,6 +263,45 @@ async def detect_pre_response_state(service: HHResponseService, page):
     if await service._is_already_responded(page):
         return ("already_responded", None)
     return None
+
+
+async def verify_post_click_outcome(
+    service: HHResponseService, page
+) -> ResponseStatus:
+    """Проверить фактическое состояние вакансии после клика перезагрузкой.
+
+    Возвращает подтверждённый исход; если явного подтверждения или отказа нет,
+    возвращает UNCONFIRMED — неопределённость не превращается в успех.
+    """
+    try:
+        await page.reload(wait_until="domcontentloaded", timeout=60000)
+    except Exception as e:
+        logger.warning(f"⚠️ Не удалось перезагрузить страницу для проверки: {e}")
+        return ResponseStatus.UNCONFIRMED
+
+    await service._handle_dialogs(page)
+
+    if await service._is_test_modal(page):
+        return ResponseStatus.TEST_REQUIRED
+    if await service._is_login_required(page):
+        return ResponseStatus.AUTH_REQUIRED
+    if await service._is_vacancy_archived(page):
+        return ResponseStatus.ARCHIVED
+    if await service._find_attach_button(page) is not None:
+        # Кнопка «Приложить письмо» появляется у уже отправленного отклика.
+        return ResponseStatus.SUCCESS
+    if await service._has_success_marker(page):
+        return ResponseStatus.SUCCESS
+    if await service._is_already_responded(page):
+        return ResponseStatus.ALREADY_RESPONDED
+    code = await service._get_error_code(page)
+    if code:
+        return status_from_error_code(code) or ResponseStatus.FAILED
+    if await service._has_error_notification(page):
+        return ResponseStatus.FAILED
+    # Кнопка отклика всё ещё на месте либо состояние не распознано:
+    # явного подтверждения нет — это неподтверждённый отклик.
+    return ResponseStatus.UNCONFIRMED
 
 
 async def detect_post_click_state(
