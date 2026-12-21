@@ -258,6 +258,15 @@ class HHResponseService(IResponseService):
     async def _verify_post_click_outcome(self, page) -> ResponseStatus:
         return await response_states.verify_post_click_outcome(self, page)
 
+    async def _verify_and_dump(
+        self, page, dump_tag: str
+    ) -> ResponseStatus:
+        """Верифицировать исход reload'ом; при UNCONFIRMED сохранить дамп."""
+        verified = await self._verify_post_click_outcome(page)
+        if verified == ResponseStatus.UNCONFIRMED:
+            await self._dump_page_debug(page, dump_tag)
+        return verified
+
     async def _wait_for_submit_outcome(self, page):
         return await response_actions.wait_for_submit_outcome(self, page)
 
@@ -367,13 +376,9 @@ class HHResponseService(IResponseService):
                 # Ни попапа, ни маркера — проверяем фактическое состояние
                 # вакансии перезагрузкой; неопределённость не считаем успехом.
                 logger.info("🔎 Проверяем фактическое состояние после клика")
-                verified = await self._verify_post_click_outcome(page)
-                if verified == ResponseStatus.UNCONFIRMED:
-                    logger.warning(
-                        "❔ Отклик не подтверждён после перезагрузки страницы"
-                    )
-                    await self._dump_page_debug(page, "unconfirmed_after_click")
-                return verified
+                return await self._verify_and_dump(
+                    page, "unconfirmed_after_click"
+                )
 
             kind = state[0]
             if kind == "test":
@@ -388,10 +393,9 @@ class HHResponseService(IResponseService):
             if kind == "success":
                 # Маркер на текущей странице — ещё не подтверждение:
                 # перезагружаем и проверяем фактическое состояние вакансии.
-                verified = await self._verify_post_click_outcome(page)
-                if verified == ResponseStatus.UNCONFIRMED:
-                    await self._dump_page_debug(page, "success_not_verified")
-                return verified
+                return await self._verify_and_dump(
+                    page, "success_not_verified"
+                )
             if kind == "already":
                 return ResponseStatus.ALREADY_RESPONDED
             if kind == "error":
@@ -407,10 +411,9 @@ class HHResponseService(IResponseService):
                     ResponseStatus.SUCCESS,
                     ResponseStatus.OUTCOME_UNKNOWN,
                 ):
-                    verified = await self._verify_post_click_outcome(page)
-                    if verified == ResponseStatus.UNCONFIRMED:
-                        await self._dump_page_debug(page, "unconfirmed_after_submit")
-                    return verified
+                    return await self._verify_and_dump(
+                        page, "unconfirmed_after_submit"
+                    )
                 return status
 
             logger.warning(f"❓ Неизвестное состояние после клика: {kind}")

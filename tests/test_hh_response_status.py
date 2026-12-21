@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.hh_client import debug_dump, response_states
 from app.hh_client.hh_response import (
     ERROR_CODE_SELECTOR,
     GUEST_FORM_FALLBACK_MARKERS,
@@ -14,7 +15,6 @@ from app.hh_client.hh_response import (
     TransientResponseError,
     is_permanent_response_error,
 )
-from app.hh_client import response_states
 from app.hh_client.response_status import ResponseStatus
 
 
@@ -347,6 +347,47 @@ async def test_verify_post_click_outcome_polls_until_marker_appears(
 
     assert result == ResponseStatus.SUCCESS
     assert calls["n"] >= 2
+
+
+async def test_verify_and_dump_saves_screenshot_on_unconfirmed(mocker):
+    """UNCONFIRMED → дамп и путь скриншота в _last_debug_screenshot."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=ResponseStatus.UNCONFIRMED),
+    )
+    dump = mocker.patch.object(
+        debug_dump,
+        "dump_page_debug",
+        AsyncMock(return_value="logs/debug/shot.png"),
+    )
+
+    result = await service._verify_and_dump(page, "unconfirmed_after_click")
+
+    assert result == ResponseStatus.UNCONFIRMED
+    dump.assert_awaited_once_with(page, "unconfirmed_after_click", screenshot=True)
+    assert service._last_debug_screenshot == "logs/debug/shot.png"
+
+
+async def test_verify_and_dump_does_not_dump_confirmed_outcome(mocker):
+    """Подтверждённый исход не требует debug-дампа."""
+    service = HHResponseService()
+    service._last_debug_screenshot = None
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=ResponseStatus.SUCCESS),
+    )
+    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+
+    result = await service._verify_and_dump(page, "success_not_verified")
+
+    assert result == ResponseStatus.SUCCESS
+    dump.assert_not_awaited()
+    assert service._last_debug_screenshot is None
 
 
 def test_status_from_error_code():
