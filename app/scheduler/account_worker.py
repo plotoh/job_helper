@@ -652,7 +652,7 @@ class AccountWorker:
             elif state.status == 'paused':
                 if state.pause_until is not None or state.manual_override:
                     # Временная пауза (/pause) или ручной режим не снимают
-                    # auth-паузу — приводим к канонической паузе авторизации.
+                    # паузу авторизации — приводим к канонической паузе авторизации.
                     await repo.update_status(
                         self.account_id, today, 'paused',
                         pause_until=None, manual_override=False,

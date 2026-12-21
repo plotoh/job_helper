@@ -33,9 +33,11 @@ def outcome_effects(
     осознанное решение, см. docs/OPS.md.
 
     unconfirmed: консервативно списываем дневной лимит (increment_done=True),
-    но НЕ увеличиваем used_count (вакансия остаётся доступной для других до
-    ручного разбора), error_type="unconfirmed", глобальная блокировка
-    вакансии обрабатывается в _do_response отдельно.
+    но НЕ увеличиваем used_count, error_type="unconfirmed". Глобальная
+    блокировка вакансии для всех аккаунтов до ручного разбора реализуется
+    через mark_responded(status='unconfirmed') и NOT EXISTS по любому
+    аккаунту с response_status='unconfirmed' в
+    VacancyRepository.get_random_unresponded.
     """
     if status_value in SUCCESS_STATUSES:
         return OutcomeEffects(increment_used=True, increment_done=True)

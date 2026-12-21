@@ -447,7 +447,7 @@ async def test_auth_pause_resumes_after_cookie_update(
 
 
 def _auth_paused_worker(worker, mocker, tmp_path):
-    """Воркер в auth-паузе с зафиксированным digest текущих cookies."""
+    """Воркер на паузе авторизации с зафиксированным digest текущих cookies."""
     from app.hh_client.cookie_loader import cookie_file_digest
 
     cookie_file = tmp_path / "user.txt"
@@ -797,7 +797,7 @@ async def test_unconfirmed_records_error_and_spends_quota(worker, mocker, fake_s
 async def test_paused_without_pause_until_skips_selection_and_sending(
     worker, mocker, fake_session
 ):
-    """Рестарт с auth-паузой (paused без pause_until) не выбирает вакансию."""
+    """Рестарт с паузой авторизации (paused без pause_until) не выбирает вакансию."""
     state = mocker.Mock(
         daily_limit=10,
         done_count=0,
