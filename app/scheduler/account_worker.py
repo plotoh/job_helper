@@ -551,15 +551,54 @@ class AccountWorker:
 
         today = msk_now().date()
         async with AsyncSessionLocal() as s:
-            state = await AccountStateRepository(s).get_for_today(
-                self.account_id, today
-            )
-        if state is not None and state.status != 'paused':
-            self.auth_paused = False
-            self._auth_pause_cookie_digest = None
-            self.auth_failures = 0
-            self.log.info("▶️ Аккаунт возобновлён вручную")
-            return
+            repo = AccountStateRepository(s)
+            state = await repo.get_for_today(self.account_id, today)
+            if state is None:
+                # Новый день без state — не повод возобновлять аккаунт.
+                await ensure_daily_state(
+                    repo, self.account_id, today, self.cfg, status='paused'
+                )
+                self.log.info(
+                    "⏸️ Пауза авторизации сохранена: новый state создан в paused"
+                )
+            elif state.status == 'pending':
+                # Планировщик создаёт pending на новый день — это не ручное
+                # возобновление, переводим в паузу авторизации.
+                await repo.update_status(
+                    self.account_id, today, 'paused',
+                    pause_until=None, manual_override=False,
+                )
+                self.log.info(
+                    "⏸️ Пауза авторизации сохранена: pending переведён в paused"
+                )
+            elif state.status == 'paused':
+                if state.pause_until is not None or state.manual_override:
+                    # Временная пауза (/pause) или ручной режим не снимают
+                    # auth-паузу — приводим к канонической паузе авторизации.
+                    await repo.update_status(
+                        self.account_id, today, 'paused',
+                        pause_until=None, manual_override=False,
+                    )
+                    self.log.info(
+                        "⏸️ Пауза авторизации сохранена: состояние приведено "
+                        "к paused без срока и manual_override"
+                    )
+            elif state.status == 'active':
+                self.auth_paused = False
+                self._auth_pause_cookie_digest = None
+                self.auth_failures = 0
+                self.log.info("▶️ Аккаунт возобновлён вручную")
+                return
+            else:
+                # Прочие статусы (например, completed) не возобновляют аккаунт.
+                await repo.update_status(
+                    self.account_id, today, 'paused',
+                    pause_until=None, manual_override=False,
+                )
+                self.log.warning(
+                    f"⏸️ Пауза авторизации сохранена: статус {state.status!r} "
+                    "приведён к paused"
+                )
 
         await self._interruptible_sleep(
             max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
