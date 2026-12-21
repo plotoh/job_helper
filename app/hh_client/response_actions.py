@@ -10,6 +10,7 @@ from app.hh_client import page_utils
 from app.hh_client.response_errors import status_from_error_code
 from app.hh_client.response_status import ResponseStatus
 from app.hh_client.response_timing import (
+    ATTACH_FIELD_WAIT_SECONDS,
     ATTACH_OUTCOME_WAIT_SECONDS,
     POLL_INTERVAL_SECONDS,
     SUBMIT_OUTCOME_WAIT_SECONDS,
@@ -140,7 +141,7 @@ async def attach_cover_letter(
 
     letter_field = await page_utils.poll_until(
         _find_field,
-        timeout=8.0,
+        timeout=ATTACH_FIELD_WAIT_SECONDS,
         interval=POLL_INTERVAL_SECONDS,
     )
 
