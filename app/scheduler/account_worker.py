@@ -24,11 +24,13 @@ from app.hh_client.cookie_loader import (
 )
 from app.hh_client.hh_response import HHResponseService
 from app.hh_client.message_generator import generate_message
+from app.hh_client.response_states import is_logged_in
 from app.hh_client.response_status import (
     PENDING_STATUS,
     SUCCESS_STATUSES,
     ResponseStatus,
 )
+from app.hh_client.response_timing import AUTH_WAIT_SECONDS
 from app.scheduler.daily_planner import ensure_daily_state
 from app.scheduler.day_policy import DayActionKind, decide_day_action
 from app.scheduler.day_policy import check_pause as _policy_check_pause
@@ -519,6 +521,30 @@ class AccountWorker:
             "или нажмите «Обычный режим» в UI.", self.cookie_file
         )
 
+    async def _verify_auth_logged_in(self) -> bool | None:
+        """Проверить фактическую авторизацию на новой странице hh.ru.
+
+        True — залогинен, False — явный гость, None — не определено/ошибка.
+        """
+        page = None
+        try:
+            page = await asyncio.wait_for(self.context.new_page(), timeout=15)
+            await page.goto(
+                "https://hh.ru/", wait_until="domcontentloaded", timeout=60000
+            )
+            result = await is_logged_in(page, timeout=AUTH_WAIT_SECONDS)
+            self.log.info(f"🔐 Проверка авторизации: {result!r}")
+            return result
+        except Exception as e:
+            self.log.error(f"Не удалось проверить авторизацию: {e}")
+            return None
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+
     async def _handle_auth_pause(self) -> None:
         """Ждём обновления cookies или ручного возобновления из UI."""
         digest = cookie_file_digest(self.cookie_file)
@@ -539,20 +565,72 @@ class AccountWorker:
                     watch_pause=False,
                 )
                 return
-            async with AsyncSessionLocal() as s:
-                await AccountStateRepository(s).update_status(
-                    self.account_id, msk_now().date(), 'active', pause_until=None
+            # Фиксируем digest сразу после применения: при неудачной проверке
+            # те же cookies не перезагружаем бесконечно.
+            self._auth_pause_cookie_digest = digest
+            verified = await self._verify_auth_logged_in()
+            if verified is True:
+                async with AsyncSessionLocal() as s:
+                    await AccountStateRepository(s).update_status(
+                        self.account_id, msk_now().date(), 'active',
+                        pause_until=None,
+                    )
+                self.auth_paused = False
+                self._auth_pause_cookie_digest = None
+                self.auth_failures = 0
+                self.log.info(
+                    "♻️ Cookies обновлены, авторизация подтверждена — "
+                    "аккаунт автоматически возобновлён"
                 )
-            self.auth_paused = False
-            self._auth_pause_cookie_digest = None
-            self.auth_failures = 0
-            self.log.info("♻️ Cookies обновлены — аккаунт автоматически возобновлён")
+                return
+            self.log.warning(
+                f"⏸️ Cookies обновлены, но авторизация не подтверждена "
+                f"({verified!r}) — аккаунт остаётся на паузе"
+            )
+            await self._interruptible_sleep(
+                max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
+                watch_pause=False,
+            )
             return
 
         today = msk_now().date()
         async with AsyncSessionLocal() as s:
+            state = await AccountStateRepository(s).get_for_today(
+                self.account_id, today
+            )
+
+        if state is not None and state.status == 'active':
+            # Ручное возобновление из UI подтверждаем фактической проверкой.
+            verified = await self._verify_auth_logged_in()
+            if verified is True:
+                async with AsyncSessionLocal() as s:
+                    await AccountStateRepository(s).update_status(
+                        self.account_id, today, 'active', pause_until=None,
+                    )
+                self.auth_paused = False
+                self._auth_pause_cookie_digest = None
+                self.auth_failures = 0
+                self.log.info(
+                    "▶️ Ручное возобновление подтверждено проверкой авторизации"
+                )
+                return
+            async with AsyncSessionLocal() as s:
+                await AccountStateRepository(s).update_status(
+                    self.account_id, today, 'paused',
+                    pause_until=None, manual_override=False,
+                )
+            self.log.warning(
+                f"⏸️ Ручное возобновление не подтверждено авторизацией "
+                f"({verified!r}) — аккаунт возвращён на паузу"
+            )
+            await self._interruptible_sleep(
+                max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
+                watch_pause=False,
+            )
+            return
+
+        async with AsyncSessionLocal() as s:
             repo = AccountStateRepository(s)
-            state = await repo.get_for_today(self.account_id, today)
             if state is None:
                 # Новый день без state — не повод возобновлять аккаунт.
                 await ensure_daily_state(
@@ -583,12 +661,6 @@ class AccountWorker:
                         "⏸️ Пауза авторизации сохранена: состояние приведено "
                         "к paused без срока и manual_override"
                     )
-            elif state.status == 'active':
-                self.auth_paused = False
-                self._auth_pause_cookie_digest = None
-                self.auth_failures = 0
-                self.log.info("▶️ Аккаунт возобновлён вручную")
-                return
             else:
                 # Прочие статусы (например, completed) не возобновляют аккаунт.
                 await repo.update_status(

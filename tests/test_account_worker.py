@@ -427,6 +427,9 @@ async def test_auth_pause_resumes_after_cookie_update(
         "app.scheduler.account_worker.AccountStateRepository",
         return_value=state_repo,
     )
+    verify = mocker.patch.object(
+        worker, "_verify_auth_logged_in", AsyncMock(return_value=True)
+    )
     cookie_file.write_text("new", encoding="utf-8")
 
     await worker._handle_auth_pause()
@@ -435,10 +438,12 @@ async def test_auth_pause_resumes_after_cookie_update(
     worker.browser_manager.reload_cookies.assert_awaited_once_with(
         worker.context, cookies
     )
+    verify.assert_awaited_once()
     state_repo.update_status.assert_awaited_once()
     assert state_repo.update_status.await_args.args[2] == 'active'
     assert worker.auth_paused is False
     assert worker.auth_failures == 0
+    assert worker._auth_pause_cookie_digest is None
 
 
 async def test_auth_pause_resumes_on_manual_ui_resume(
@@ -458,9 +463,13 @@ async def test_auth_pause_resumes_on_manual_ui_resume(
         "app.scheduler.account_worker.AccountStateRepository",
         return_value=state_repo,
     )
+    verify = mocker.patch.object(
+        worker, "_verify_auth_logged_in", AsyncMock(return_value=True)
+    )
 
     await worker._handle_auth_pause()
 
+    verify.assert_awaited_once()
     assert worker.auth_paused is False
     assert worker.auth_failures == 0
 
