@@ -259,10 +259,22 @@ class HHResponseService(IResponseService):
         return await response_states.verify_post_click_outcome(self, page)
 
     async def _verify_and_dump(
-        self, page, dump_tag: str
+        self, page, dump_tag: str, *, confirmed_success: bool = False
     ) -> ResponseStatus:
-        """Верифицировать исход reload'ом; при UNCONFIRMED сохранить дамп."""
+        """Верифицировать исход reload'ом; при UNCONFIRMED сохранить дамп.
+
+        confirmed_success=True означает, что успех уже был подтверждён
+        маркером до перезагрузки: если после reload hh.ru показывает только
+        «уже откликались» (маркер успеха мог не отрисоваться), сохраняем
+        подтверждённый SUCCESS, а не понижаем его до ALREADY_RESPONDED.
+        """
         verified = await self._verify_post_click_outcome(page)
+        if confirmed_success and verified == ResponseStatus.ALREADY_RESPONDED:
+            logger.info(
+                "✅ Подтверждённый успех сохранён после reload "
+                "(на странице только already_responded)"
+            )
+            verified = ResponseStatus.SUCCESS
         if verified == ResponseStatus.UNCONFIRMED:
             await self._dump_page_debug(page, dump_tag)
         return verified
@@ -394,7 +406,7 @@ class HHResponseService(IResponseService):
                 # Маркер на текущей странице — ещё не подтверждение:
                 # перезагружаем и проверяем фактическое состояние вакансии.
                 return await self._verify_and_dump(
-                    page, "success_not_verified"
+                    page, "success_not_verified", confirmed_success=True
                 )
             if kind == "already":
                 return ResponseStatus.ALREADY_RESPONDED
@@ -412,7 +424,9 @@ class HHResponseService(IResponseService):
                     ResponseStatus.OUTCOME_UNKNOWN,
                 ):
                     return await self._verify_and_dump(
-                        page, "unconfirmed_after_submit"
+                        page,
+                        "unconfirmed_after_submit",
+                        confirmed_success=status == ResponseStatus.SUCCESS,
                     )
                 return status
 

@@ -390,6 +390,29 @@ async def test_verify_and_dump_does_not_dump_confirmed_outcome(mocker):
     assert service._last_debug_screenshot is None
 
 
+async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
+    """Подтверждённый до reload успех не понижается до ALREADY_RESPONDED."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=ResponseStatus.ALREADY_RESPONDED),
+    )
+    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+
+    confirmed = await service._verify_and_dump(
+        page, "success_not_verified", confirmed_success=True
+    )
+    unconfirmed = await service._verify_and_dump(
+        page, "success_not_verified", confirmed_success=False
+    )
+
+    assert confirmed == ResponseStatus.SUCCESS
+    assert unconfirmed == ResponseStatus.ALREADY_RESPONDED
+    dump.assert_not_awaited()
+
+
 def test_status_from_error_code():
     assert HHResponseService._status_from_error_code("test-required") == ResponseStatus.TEST_REQUIRED
     assert HHResponseService._status_from_error_code("alreadyApplied") == ResponseStatus.ALREADY_RESPONDED
