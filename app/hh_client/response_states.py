@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING
 from app.hh_client import page_utils
 from app.hh_client.response_errors import status_from_error_code
 from app.hh_client.response_status import ResponseStatus
+from app.hh_client.response_timing import (
+    POLL_INTERVAL_SECONDS,
+    VERIFY_OUTCOME_WAIT_SECONDS,
+)
 from app.hh_client.selectors.base import text_pattern_selector
 from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 from app.hh_client.selectors.response import (
@@ -272,6 +276,9 @@ async def verify_post_click_outcome(
 
     Возвращает подтверждённый исход; если явного подтверждения или отказа нет,
     возвращает UNCONFIRMED — неопределённость не превращается в успех.
+    После reload маркеры могут появиться не сразу, поэтому делаем короткий
+    poll_until до определённого состояния (таймаут/интервал — константы
+    модуля, тесты могут их подменять).
     """
     try:
         await page.reload(wait_until="domcontentloaded", timeout=60000)
@@ -281,27 +288,38 @@ async def verify_post_click_outcome(
 
     await service._handle_dialogs(page)
 
-    if await service._is_test_modal(page):
-        return ResponseStatus.TEST_REQUIRED
-    if await service._is_login_required(page):
-        return ResponseStatus.AUTH_REQUIRED
-    if await service._is_vacancy_archived(page):
-        return ResponseStatus.ARCHIVED
-    if await service._find_attach_button(page) is not None:
-        # Кнопка «Приложить письмо» появляется у уже отправленного отклика.
-        return ResponseStatus.SUCCESS
-    if await service._has_success_marker(page):
-        return ResponseStatus.SUCCESS
-    if await service._is_already_responded(page):
-        return ResponseStatus.ALREADY_RESPONDED
-    code = await service._get_error_code(page)
-    if code:
-        return status_from_error_code(code) or ResponseStatus.FAILED
-    if await service._has_error_notification(page):
-        return ResponseStatus.FAILED
-    # Кнопка отклика всё ещё на месте либо состояние не распознано:
-    # явного подтверждения нет — это неподтверждённый отклик.
-    return ResponseStatus.UNCONFIRMED
+    async def _probe() -> ResponseStatus | None:
+        if await service._is_test_modal(page):
+            return ResponseStatus.TEST_REQUIRED
+        if await service._is_login_required(page):
+            return ResponseStatus.AUTH_REQUIRED
+        if await service._is_vacancy_archived(page):
+            return ResponseStatus.ARCHIVED
+        if await service._find_attach_button(page) is not None:
+            # Кнопка «Приложить письмо» появляется у уже отправленного отклика.
+            return ResponseStatus.SUCCESS
+        if await service._has_success_marker(page):
+            return ResponseStatus.SUCCESS
+        if await service._is_already_responded(page):
+            return ResponseStatus.ALREADY_RESPONDED
+        code = await service._get_error_code(page)
+        if code:
+            return status_from_error_code(code) or ResponseStatus.FAILED
+        if await service._has_error_notification(page):
+            return ResponseStatus.FAILED
+        # Кнопка отклика всё ещё на месте либо состояние не распознано:
+        # определённого исхода нет, продолжаем опрос до таймаута.
+        return None
+
+    verified = await page_utils.poll_until(
+        _probe,
+        timeout=VERIFY_OUTCOME_WAIT_SECONDS,
+        interval=POLL_INTERVAL_SECONDS,
+    )
+    if verified is None:
+        # По таймауту — только UNCONFIRMED, не успех.
+        return ResponseStatus.UNCONFIRMED
+    return verified
 
 
 async def detect_post_click_state(

@@ -14,6 +14,7 @@ from app.hh_client.hh_response import (
     TransientResponseError,
     is_permanent_response_error,
 )
+from app.hh_client import response_states
 from app.hh_client.response_status import ResponseStatus
 
 
@@ -280,6 +281,72 @@ async def test_wait_for_submit_outcome_detects_success(mocker):
     mocker.patch.object(service, "_has_success_marker", AsyncMock(return_value=True))
 
     assert await service._wait_for_submit_outcome(page) == ResponseStatus.SUCCESS
+
+
+def _patch_empty_verify_checks(service, mocker):
+    patch = mocker.patch.object
+    patch(service, "_handle_dialogs", AsyncMock())
+    patch(service, "_is_test_modal", AsyncMock(return_value=False))
+    patch(service, "_is_login_required", AsyncMock(return_value=False))
+    patch(service, "_is_vacancy_archived", AsyncMock(return_value=False))
+    patch(service, "_find_attach_button", AsyncMock(return_value=None))
+    patch(service, "_has_success_marker", AsyncMock(return_value=False))
+    patch(service, "_is_already_responded", AsyncMock(return_value=False))
+    patch(service, "_get_error_code", AsyncMock(return_value=None))
+    patch(service, "_has_error_notification", AsyncMock(return_value=False))
+
+
+async def test_verify_post_click_outcome_reload_error_is_unconfirmed(mocker):
+    """Ошибка reload при верификации → UNCONFIRMED, не успех."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    page.reload = AsyncMock(side_effect=RuntimeError("net::ERR_FAILED"))
+
+    result = await service._verify_post_click_outcome(page)
+
+    assert result == ResponseStatus.UNCONFIRMED
+
+
+async def test_verify_post_click_outcome_timeout_is_unconfirmed(
+    mocker, monkeypatch
+):
+    """Нет определённого состояния по таймауту → UNCONFIRMED."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    page.reload = AsyncMock()
+    _patch_empty_verify_checks(service, mocker)
+    monkeypatch.setattr(response_states, "VERIFY_OUTCOME_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(response_states, "POLL_INTERVAL_SECONDS", 0.01)
+
+    result = await service._verify_post_click_outcome(page)
+
+    assert result == ResponseStatus.UNCONFIRMED
+
+
+async def test_verify_post_click_outcome_polls_until_marker_appears(
+    mocker, monkeypatch
+):
+    """Маркер успеха появился после domcontentloaded → poll дожидается его."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    page.reload = AsyncMock()
+    _patch_empty_verify_checks(service, mocker)
+    calls = {"n": 0}
+
+    def _marker(*_args):
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    mocker.patch.object(
+        service, "_has_success_marker", AsyncMock(side_effect=_marker)
+    )
+    monkeypatch.setattr(response_states, "VERIFY_OUTCOME_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(response_states, "POLL_INTERVAL_SECONDS", 0.01)
+
+    result = await service._verify_post_click_outcome(page)
+
+    assert result == ResponseStatus.SUCCESS
+    assert calls["n"] >= 2
 
 
 def test_status_from_error_code():
