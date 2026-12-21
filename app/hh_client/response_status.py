@@ -29,6 +29,8 @@ class ResponseStatus(str, Enum):
 
 
 # Терминальные статусы: вакансия больше не предлагается этому аккаунту.
+# auth_required сюда не входит: по issue #5 это пауза аккаунта, а вакансия
+# остаётся в пуле (и для этого аккаунта после возобновления, и для других).
 TERMINAL_STATUSES = frozenset({
     ResponseStatus.SUCCESS.value,
     ResponseStatus.WO_SOPROVOD.value,
@@ -36,7 +38,6 @@ TERMINAL_STATUSES = frozenset({
     ResponseStatus.ALREADY_RESPONDED.value,
     ResponseStatus.OTHER_COUNTRY.value,
     ResponseStatus.ARCHIVED.value,
-    ResponseStatus.AUTH_REQUIRED.value,
     ResponseStatus.FAILED.value,
     ResponseStatus.OUTCOME_UNKNOWN.value,
     ResponseStatus.UNCONFIRMED.value,

@@ -27,8 +27,13 @@ def test_unknown_status_is_rejected():
 
 
 def test_terminal_statuses_cover_every_status():
-    assert TERMINAL_STATUSES == {status.value for status in ResponseStatus}
+    # Терминальные статусы — уже не весь enum: pending и auth_required
+    # не закрывают вакансию для аккаунта (auth_required — пауза аккаунта).
+    assert TERMINAL_STATUSES == {
+        status.value for status in ResponseStatus
+    } - {ResponseStatus.AUTH_REQUIRED.value}
     assert PENDING_STATUS not in TERMINAL_STATUSES
+    assert ResponseStatus.AUTH_REQUIRED.value not in TERMINAL_STATUSES
 
 
 def test_success_statuses_are_subset_of_terminal():
