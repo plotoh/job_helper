@@ -49,26 +49,77 @@ def load_fixture(name: str) -> str:
 class FixturePage:
     """Обёртка над реальной страницей Chromium: goto подставляет фикстуру вместо сети."""
 
-    def __init__(self, page, html: str, reload_htmls: list[str] | None = None):
+    def __init__(
+        self,
+        page,
+        html: str,
+        reload_htmls: list[str] | None = None,
+        click_transitions: dict[str, str] | None = None,
+        reload_errors: list[Exception | None] | None = None,
+    ):
         self._page = page
         self._html = html
         self._reload_htmls = list(reload_htmls or [])
+        self._click_transitions = dict(click_transitions or {})
+        self._reload_errors = list(reload_errors or [])
         self._current_html = html
+        self.reload_count = 0
+
+    async def _apply_html(self, html: str):
+        self._current_html = html
+        await self._page.set_content(html, wait_until="domcontentloaded")
+        if self._click_transitions:
+            await self._page.evaluate(
+                _CLICK_TRANSITIONS_SCRIPT, self._click_transitions
+            )
 
     async def goto(self, url: str, **kwargs):
-        self._current_html = self._html
-        await self._page.set_content(self._current_html, wait_until="domcontentloaded")
+        await self._apply_html(self._html)
         return None
 
     async def reload(self, **kwargs):
         """Перезагрузка: следующая фикстура из очереди (или та же страница)."""
+        self.reload_count += 1
+        if self._reload_errors:
+            error = self._reload_errors.pop(0)
+            if error is not None:
+                raise error
         if self._reload_htmls:
             self._current_html = self._reload_htmls.pop(0)
-        await self._page.set_content(self._current_html, wait_until="domcontentloaded")
+        await self._apply_html(self._current_html)
         return None
 
     def __getattr__(self, name):
         return getattr(self._page, name)
+
+
+_CLICK_TRANSITIONS_SCRIPT = """(transitions) => {
+  window.__fixtureClickTransitions = transitions;
+  function install() {
+    if (window.__fixtureClickHandler) {
+      document.removeEventListener('click', window.__fixtureClickHandler, true);
+    }
+    window.__fixtureClickHandler = (event) => {
+      const current = window.__fixtureClickTransitions || {};
+      const target = event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      for (const [selector, html] of Object.entries(current)) {
+        if (target.closest(selector)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          document.open();
+          document.write(html);
+          document.close();
+          window.__fixtureClickTransitions = current;
+          install();
+          return;
+        }
+      }
+    };
+    document.addEventListener('click', window.__fixtureClickHandler, true);
+  }
+  install();
+}"""
 
 
 class FixtureContext:
@@ -79,6 +130,8 @@ class FixtureContext:
         browser,
         fixture_name: str,
         reload_fixtures: list[str] | None = None,
+        click_fixtures: dict[str, str] | None = None,
+        reload_errors: list[Exception | None] | None = None,
     ):
         self._browser = browser
         self._fixture_name = fixture_name
@@ -86,16 +139,29 @@ class FixtureContext:
         self._reload_htmls = [
             load_fixture(name) for name in (reload_fixtures or [])
         ]
+        self._click_transitions = {
+            selector: load_fixture(name)
+            for selector, name in (click_fixtures or {}).items()
+        }
+        self._reload_errors = list(reload_errors or [])
         self._context = None
         self._raw_page = None
         self._page = None
+
+    @property
+    def page(self) -> FixturePage | None:
+        return self._page
 
     async def new_page(self):
         if self._page is None:
             self._context = await self._browser.new_context()
             self._raw_page = await self._context.new_page()
             self._page = FixturePage(
-                self._raw_page, self._html, self._reload_htmls
+                self._raw_page,
+                self._html,
+                self._reload_htmls,
+                self._click_transitions,
+                self._reload_errors,
             )
         return self._page
 
@@ -124,6 +190,34 @@ async def fixture_page(browser, fixture_name: str):
 @pytest.fixture
 def service() -> HHResponseService:
     return HHResponseService()
+
+
+def _patch_fast_response_timeouts(monkeypatch):
+    """Короткие таймауты опросов, чтобы Chromium-тесты не ждали секунды."""
+    monkeypatch.setattr(
+        "app.hh_client.hh_response.POST_CLICK_WAIT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "app.hh_client.hh_response.POLL_INTERVAL_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_states.VERIFY_OUTCOME_WAIT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_states.POLL_INTERVAL_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_actions.SUBMIT_OUTCOME_WAIT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_actions.ATTACH_OUTCOME_WAIT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_actions.ATTACH_FIELD_WAIT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_actions.POLL_INTERVAL_SECONDS", 0.05
+    )
 
 
 # === LIST PARSER TESTS ===
@@ -434,13 +528,15 @@ async def test_response_service_statuses(
         ("guest", ResponseStatus.AUTH_REQUIRED),
         ("archived", ResponseStatus.ARCHIVED),
         ("error", ResponseStatus.FAILED),
+        ("error_notification", ResponseStatus.FAILED),
         ("response_button", ResponseStatus.UNCONFIRMED),
     ],
 )
 async def test_verify_post_click_outcome(
-    browser, service, fixture_name, expected_status
+    browser, service, monkeypatch, fixture_name, expected_status
 ):
     """Верификация перезагрузкой различает все исходы и не выдаёт неопределённость за успех."""
+    _patch_fast_response_timeouts(monkeypatch)
     async with fixture_page(browser, fixture_name) as page:
         assert (
             await verify_post_click_outcome(service, page) == expected_status
@@ -464,12 +560,7 @@ async def test_response_service_post_click_verification(
     from app.config import settings
 
     monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        "app.hh_client.hh_response.POST_CLICK_WAIT_SECONDS", 0.2
-    )
-    monkeypatch.setattr(
-        "app.hh_client.hh_response.POLL_INTERVAL_SECONDS", 0.05
-    )
+    _patch_fast_response_timeouts(monkeypatch)
 
     async with FixtureContext(
         browser, fixture_name, reload_fixtures=reload_fixtures
@@ -479,6 +570,227 @@ async def test_response_service_post_click_verification(
         )
 
     assert result.status == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reload_fixtures,expected_status",
+    [
+        (["success"], ResponseStatus.SUCCESS),
+        (["already_responded"], ResponseStatus.SUCCESS),
+        (["response_button"], ResponseStatus.UNCONFIRMED),
+    ],
+)
+async def test_response_service_confirmed_success_branch(
+    browser, service, monkeypatch, tmp_path, reload_fixtures, expected_status
+):
+    """Ветка kind=success после клика: reload подтверждает успех и не теряет его."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    _patch_fast_response_timeouts(monkeypatch)
+    respond_selector = 'button[data-qa="vacancy-response-link-top"]'
+
+    async with FixtureContext(
+        browser,
+        "response_button",
+        click_fixtures={respond_selector: "success"},
+        reload_fixtures=reload_fixtures,
+    ) as context:
+        result = await service.respond_to_vacancy(
+            "https://hh.ru/vacancy/1", "resume-1", "Тест", context
+        )
+
+    assert result.status == expected_status
+    if expected_status == ResponseStatus.UNCONFIRMED:
+        assert result.screenshot is not None
+    else:
+        assert result.screenshot is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "submit_fixture,reload_fixtures,expected_status",
+    [
+        ("success", ["success"], ResponseStatus.SUCCESS),
+        ("success", ["already_responded"], ResponseStatus.SUCCESS),
+        ("success", ["response_button"], ResponseStatus.UNCONFIRMED),
+        (None, ["success"], ResponseStatus.SUCCESS),
+        (None, ["error"], ResponseStatus.FAILED),
+        (None, ["response_button"], ResponseStatus.UNCONFIRMED),
+        ("error", [], ResponseStatus.FAILED),
+    ],
+)
+async def test_response_service_letter_field_branch(
+    browser,
+    service,
+    monkeypatch,
+    tmp_path,
+    submit_fixture,
+    reload_fixtures,
+    expected_status,
+):
+    """Ветка letter_field: отправка письма и reload-подтверждение/обработка ошибок."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    _patch_fast_response_timeouts(monkeypatch)
+    respond_selector = 'button[data-qa="vacancy-response-link-top"]'
+    submit_selector = 'button[data-qa="vacancy-response-submit-popup"]'
+    click_fixtures = {respond_selector: "letter_popup"}
+    if submit_fixture is not None:
+        click_fixtures[submit_selector] = submit_fixture
+
+    async with FixtureContext(
+        browser,
+        "response_button",
+        click_fixtures=click_fixtures,
+        reload_fixtures=reload_fixtures,
+    ) as context:
+        result = await service.respond_to_vacancy(
+            "https://hh.ru/vacancy/1", "resume-1", "Тест", context
+        )
+
+    assert result.status == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "initial_fixture,submit_fixture,reload_fixtures,expected_status,expect_reload",
+    [
+        (
+            "letter_field",
+            "success",
+            ["success"],
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            "letter_field",
+            "success",
+            ["already_responded"],
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            "letter_field",
+            "success",
+            ["response_button"],
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            "letter_field",
+            None,
+            ["success"],
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            "letter_field",
+            None,
+            ["already_responded"],
+            ResponseStatus.ALREADY_RESPONDED,
+            True,
+        ),
+        (
+            "letter_field",
+            None,
+            ["error"],
+            ResponseStatus.FAILED,
+            True,
+        ),
+        (
+            "letter_field",
+            None,
+            ["response_button"],
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            "attach_no_field",
+            None,
+            ["success"],
+            ResponseStatus.WO_SOPROVOD,
+            False,
+        ),
+    ],
+)
+async def test_response_service_attach_branch(
+    browser,
+    service,
+    monkeypatch,
+    tmp_path,
+    initial_fixture,
+    submit_fixture,
+    reload_fixtures,
+    expected_status,
+    expect_reload,
+):
+    """Ветка attach: WO_SOPROVOD без переклассификации, остальные — через reload."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    _patch_fast_response_timeouts(monkeypatch)
+    submit_selector = 'button[data-qa="vacancy-response-submit-popup"]'
+    click_fixtures = {}
+    if submit_fixture is not None:
+        click_fixtures[submit_selector] = submit_fixture
+
+    async with FixtureContext(
+        browser,
+        initial_fixture,
+        click_fixtures=click_fixtures,
+        reload_fixtures=reload_fixtures,
+    ) as context:
+        result = await service.respond_to_vacancy(
+            "https://hh.ru/vacancy/1", "resume-1", "Тест", context
+        )
+        reloads = context.page.reload_count if context.page is not None else 0
+
+    assert result.status == expected_status
+    if expect_reload:
+        assert reloads == 1
+    else:
+        assert reloads == 0
+
+
+@pytest.mark.asyncio
+async def test_reload_error_returns_unconfirmed(
+    browser, service, monkeypatch, tmp_path
+):
+    """Ошибка reload при верификации даёт UNCONFIRMED (не успех) и debug-дамп."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    _patch_fast_response_timeouts(monkeypatch)
+
+    async with FixtureContext(
+        browser,
+        "response_button",
+        reload_errors=[RuntimeError("net::ERR_FAILED")],
+    ) as context:
+        result = await service.respond_to_vacancy(
+            "https://hh.ru/vacancy/1", "resume-1", "Тест", context
+        )
+
+    assert result.status == ResponseStatus.UNCONFIRMED
+    assert result.screenshot is not None
+
+
+@pytest.mark.asyncio
+async def test_post_click_state_detection_letter_popup_and_error_notification(
+    browser, service
+):
+    """Классификация post-click: поле письма попапа и ошибка без кода."""
+    async with fixture_page(browser, "letter_popup") as page:
+        state = await detect_post_click_state(service, page)
+        assert state is not None
+        assert state[0] == "letter_field"
+
+    async with fixture_page(browser, "error_notification") as page:
+        state = await detect_post_click_state(service, page)
+        assert state == ("error", None)
 
 
 @pytest.mark.asyncio
