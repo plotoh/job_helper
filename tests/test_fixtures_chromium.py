@@ -868,3 +868,236 @@ async def test_auth_required_on_fixture_pauses_account_through_worker(
         if call.kwargs.get("status") != "pending"
     ]
     assert final[-1].kwargs["status"] == ResponseStatus.AUTH_REQUIRED.value
+
+
+@pytest.mark.asyncio
+async def test_auth_pause_full_lifecycle_through_worker(
+    browser, mocker, monkeypatch, tmp_path
+):
+    """Полный цикл паузы авторизации через воркер на Chromium-фикстурах.
+
+    auth_required → пауза; pending нового дня/рестарт её сохраняют;
+    новые cookies с успешной проверкой возобновляют; новые cookies с
+    неуспешной проверкой оставляют на паузе; ручное возобновление
+    проверяется фактической авторизацией.
+    """
+    from datetime import date
+
+    from app.config import settings
+    from app.hh_client.cookie_loader import cookie_file_digest
+    from app.scheduler.account_worker import AccountWorker
+
+    class _FakeSession:
+        def __init__(self, mock):
+            self.mock = mock
+
+        async def __aenter__(self):
+            return self.mock
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    session = mocker.AsyncMock()
+    monkeypatch.setattr(
+        "app.scheduler.account_worker.AsyncSessionLocal",
+        lambda: _FakeSession(session),
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.setup_account_logger",
+        return_value=mocker.Mock(),
+    )
+    mocker.patch.object(AccountWorker, "_apply_settings")
+
+    account = mocker.Mock()
+    account.id = 1
+    account.resume_id = "resume-1"
+    account.tg_username = "user"
+    account.is_enabled = True
+    vacancy = mocker.Mock(
+        hh_id="1", url="https://hh.ru/vacancy/1", title="Python Developer"
+    )
+
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+    state_repo.increment_done.return_value = 1
+    canonical_paused = mocker.Mock(
+        daily_limit=10,
+        done_count=0,
+        pauses=[],
+        status="paused",
+        pause_until=None,
+        manual_override=False,
+    )
+    state_repo.get_for_today.return_value = canonical_paused
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+    new_cookies = [{"name": "hhul", "value": "new"}]
+    load_cookies = mocker.patch(
+        "app.scheduler.account_worker.load_cookies_full",
+        return_value=new_cookies,
+    )
+
+    def make_worker(context, cookie_file):
+        worker = AccountWorker(
+            account=account,
+            browser_context=context,
+            template="Hello {vacancy_name}",
+        )
+        worker.cfg = {"include_junior": True, "include_senior": True}
+        worker.cookie_file = cookie_file
+        worker._log_response = mocker.AsyncMock()
+        worker._interruptible_sleep = mocker.AsyncMock()
+        return worker
+
+    # 1. auth_required на guest-фикстуре → пауза авторизации.
+    cookie_file = tmp_path / "user.txt"
+    cookie_file.write_text("old", encoding="utf-8")
+    old_digest = cookie_file_digest(cookie_file)
+    async with FixtureContext(browser, "guest") as guest_context:
+        worker = make_worker(guest_context, cookie_file)
+        await worker._do_response(10, date.today())
+
+    assert worker.auth_paused is True
+    assert worker._auth_pause_cookie_digest == old_digest
+    paused_calls = [
+        call for call in state_repo.update_status.await_args_list
+        if call.args[2] == "paused"
+    ]
+    assert paused_calls
+    assert paused_calls[-1].kwargs == {
+        "pause_until": None,
+        "manual_override": False,
+    }
+    final = [
+        call for call in vac_repo.mark_responded.await_args_list
+        if call.kwargs.get("status") != "pending"
+    ]
+    assert final[-1].kwargs["status"] == ResponseStatus.AUTH_REQUIRED.value
+
+    # 2a. pending нового дня не возобновляет паузу.
+    state_repo.update_status.reset_mock()
+    vac_repo.get_random_unresponded.reset_mock()
+    state_repo.get_for_today.return_value = mocker.Mock(
+        status="pending", pause_until=None, manual_override=False
+    )
+    async with FixtureContext(browser, "guest") as pending_context:
+        pending_worker = make_worker(pending_context, cookie_file)
+        pending_worker.auth_paused = True
+        pending_worker._auth_pause_cookie_digest = old_digest
+        await pending_worker._handle_auth_pause()
+
+    assert pending_worker.auth_paused is True
+    state_repo.update_status.assert_awaited_once()
+    args, kwargs = state_repo.update_status.await_args
+    assert args[2] == "paused"
+    assert kwargs == {"pause_until": None, "manual_override": False}
+    vac_repo.get_random_unresponded.assert_not_awaited()
+
+    # 2b. Рестарт с канонической паузой не выбирает вакансии.
+    state_repo.update_status.reset_mock()
+    state_repo.get_for_today.return_value = canonical_paused
+    async with FixtureContext(browser, "guest") as restart_context:
+        restarted = make_worker(restart_context, cookie_file)
+        restarted.auth_paused = False
+        await restarted._run_iteration()
+
+    assert restarted.auth_paused is True
+    vac_repo.get_random_unresponded.assert_not_awaited()
+    state_repo.update_status.assert_not_awaited()
+
+    # 3. Новые cookies + успешная проверка авторизации → active.
+    state_repo.update_status.reset_mock()
+    cookie_file.write_text("new-success", encoding="utf-8")
+    worker.browser_manager = mocker.AsyncMock()
+    async with FixtureContext(browser, "response_button") as logged_in_context:
+        worker.context = logged_in_context
+        await worker._handle_auth_pause()
+
+    assert worker.auth_paused is False
+    assert worker.auth_failures == 0
+    assert worker._auth_pause_cookie_digest is None
+    load_cookies.assert_called_once_with(str(cookie_file))
+    worker.browser_manager.reload_cookies.assert_awaited_once_with(
+        worker.context, new_cookies
+    )
+    state_repo.update_status.assert_awaited_once()
+    args, kwargs = state_repo.update_status.await_args
+    assert args[2] == "active"
+    assert kwargs == {"pause_until": None}
+
+    # 4. Новые cookies + неуспешная проверка → пауза сохранена.
+    fail_cookie_file = tmp_path / "failed.txt"
+    fail_cookie_file.write_text("old", encoding="utf-8")
+    fail_old_digest = cookie_file_digest(fail_cookie_file)
+    state_repo.update_status.reset_mock()
+    state_repo.get_for_today.return_value = canonical_paused
+    async with FixtureContext(browser, "guest") as guest_context:
+        fail_worker = make_worker(guest_context, fail_cookie_file)
+        fail_worker.auth_paused = True
+        fail_worker.auth_failures = 3
+        fail_worker._auth_pause_cookie_digest = fail_old_digest
+        fail_worker.browser_manager = mocker.AsyncMock()
+        fail_cookie_file.write_text("new-fail", encoding="utf-8")
+        await fail_worker._handle_auth_pause()
+
+    assert fail_worker.auth_paused is True
+    assert fail_worker.auth_failures == 3
+    assert fail_worker._auth_pause_cookie_digest == cookie_file_digest(
+        fail_cookie_file
+    )
+    state_repo.update_status.assert_not_awaited()
+    fail_worker.browser_manager.reload_cookies.assert_awaited_once()
+    fail_worker._interruptible_sleep.assert_awaited_once()
+
+    # 5a. Ручное возобновление подтверждается успешной проверкой.
+    manual_cookie_file = tmp_path / "manual.txt"
+    manual_cookie_file.write_text("same", encoding="utf-8")
+    manual_digest = cookie_file_digest(manual_cookie_file)
+    state_repo.update_status.reset_mock()
+    state_repo.get_for_today.return_value = mocker.Mock(
+        status="active", pause_until=None, manual_override=False
+    )
+    async with FixtureContext(browser, "response_button") as logged_in_context:
+        manual_worker = make_worker(logged_in_context, manual_cookie_file)
+        manual_worker.auth_paused = True
+        manual_worker.auth_failures = 3
+        manual_worker._auth_pause_cookie_digest = manual_digest
+        await manual_worker._handle_auth_pause()
+
+    assert manual_worker.auth_paused is False
+    assert manual_worker.auth_failures == 0
+    assert manual_worker._auth_pause_cookie_digest is None
+    state_repo.update_status.assert_awaited_once()
+    args, kwargs = state_repo.update_status.await_args
+    assert args[2] == "active"
+    assert kwargs == {"pause_until": None}
+
+    # 5b. Ручное возобновление без валидной авторизации → возврат в paused.
+    state_repo.update_status.reset_mock()
+    state_repo.get_for_today.return_value = mocker.Mock(
+        status="active", pause_until=None, manual_override=True
+    )
+    async with FixtureContext(browser, "guest") as guest_context:
+        manual_fail = make_worker(guest_context, manual_cookie_file)
+        manual_fail.auth_paused = True
+        manual_fail.auth_failures = 3
+        manual_fail._auth_pause_cookie_digest = manual_digest
+        await manual_fail._handle_auth_pause()
+
+    assert manual_fail.auth_paused is True
+    assert manual_fail.auth_failures == 3
+    state_repo.update_status.assert_awaited_once()
+    args, kwargs = state_repo.update_status.await_args
+    assert args[2] == "paused"
+    assert kwargs == {"pause_until": None, "manual_override": False}
+    manual_fail._interruptible_sleep.assert_awaited_once()
