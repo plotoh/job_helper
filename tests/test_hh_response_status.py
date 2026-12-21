@@ -413,6 +413,90 @@ async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
     dump.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "attach_status,verified_status,expected,expects_verify",
+    [
+        (
+            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.WO_SOPROVOD,
+            False,
+        ),
+        (
+            ResponseStatus.FAILED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.FAILED,
+            False,
+        ),
+        (
+            ResponseStatus.TEST_REQUIRED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.TEST_REQUIRED,
+            False,
+        ),
+        (
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            ResponseStatus.SUCCESS,
+            ResponseStatus.ALREADY_RESPONDED,
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            ResponseStatus.OUTCOME_UNKNOWN,
+            ResponseStatus.ALREADY_RESPONDED,
+            ResponseStatus.ALREADY_RESPONDED,
+            True,
+        ),
+        (
+            ResponseStatus.OUTCOME_UNKNOWN,
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+    ],
+)
+async def test_attach_and_verify_reload_policy(
+    mocker,
+    attach_status,
+    verified_status,
+    expected,
+    expects_verify,
+):
+    """WO_SOPROVOD/провал без reload; SUCCESS/OUTCOME_UNKNOWN — через reload."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service, "_attach_cover_letter", AsyncMock(return_value=attach_status)
+    )
+    verify = mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=verified_status),
+    )
+    dump = mocker.patch.object(
+        debug_dump,
+        "dump_page_debug",
+        AsyncMock(return_value="logs/debug/attach.png"),
+    )
+
+    result = await service._attach_and_verify(page, "Письмо")
+
+    assert result == expected
+    assert verify.await_count == (1 if expects_verify else 0)
+    if verified_status == ResponseStatus.UNCONFIRMED and expects_verify:
+        dump.assert_awaited_once_with(
+            page, "unconfirmed_after_attach", screenshot=True
+        )
+        assert service._last_debug_screenshot == "logs/debug/attach.png"
+    else:
+        dump.assert_not_awaited()
+
+
 def test_status_from_error_code():
     assert HHResponseService._status_from_error_code("test-required") == ResponseStatus.TEST_REQUIRED
     assert HHResponseService._status_from_error_code("alreadyApplied") == ResponseStatus.ALREADY_RESPONDED

@@ -198,6 +198,26 @@ class HHResponseService(IResponseService):
     async def _attach_cover_letter(self, page, message: str) -> ResponseStatus:
         return await response_actions.attach_cover_letter(self, page, message)
 
+    async def _attach_and_verify(self, page, message: str) -> ResponseStatus:
+        """Приложить письмо и подтвердить исход перезагрузкой страницы.
+
+        WO_SOPROVOD/FAILED/TEST_REQUIRED — легаси-исходы прикладывания без
+        переклассификации. SUCCESS/OUTCOME_UNKNOWN подтверждаем фактическим
+        состоянием вакансии после reload (подтверждённый SUCCESS не теряется,
+        если reload показывает only already_responded).
+        """
+        status = await self._attach_cover_letter(page, message)
+        if status not in (
+            ResponseStatus.SUCCESS,
+            ResponseStatus.OUTCOME_UNKNOWN,
+        ):
+            return status
+        return await self._verify_and_dump(
+            page,
+            "unconfirmed_after_attach",
+            confirmed_success=status == ResponseStatus.SUCCESS,
+        )
+
     # ---------- Основной метод ----------
 
     async def respond_to_vacancy(
@@ -335,8 +355,8 @@ class HHResponseService(IResponseService):
 
             kind = state[0]
             if kind == "attach":
-                logger.debug("🔬 [diag] есть кнопка 'Приложить' → _attach_cover_letter")
-                return await self._attach_cover_letter(page, message)
+                logger.debug("🔬 [diag] есть кнопка 'Приложить' → _attach_and_verify")
+                return await self._attach_and_verify(page, message)
             if kind == "archived":
                 logger.info("📦 Вакансия в архиве — пропускаем")
                 return ResponseStatus.ARCHIVED
@@ -401,7 +421,7 @@ class HHResponseService(IResponseService):
                 await self._dump_page_debug(page, "login_required_after_click")
                 return ResponseStatus.AUTH_REQUIRED
             if kind == "attach":
-                return await self._attach_cover_letter(page, message)
+                return await self._attach_and_verify(page, message)
             if kind == "success":
                 # Маркер на текущей странице — ещё не подтверждение:
                 # перезагружаем и проверяем фактическое состояние вакансии.
