@@ -446,17 +446,24 @@ async def test_auth_pause_resumes_after_cookie_update(
     assert worker._auth_pause_cookie_digest is None
 
 
-async def test_auth_pause_resumes_on_manual_ui_resume(
-    worker, mocker, fake_session, tmp_path
-):
+def _auth_paused_worker(worker, mocker, tmp_path):
+    """Воркер в auth-паузе с зафиксированным digest текущих cookies."""
+    from app.hh_client.cookie_loader import cookie_file_digest
+
     cookie_file = tmp_path / "user.txt"
     cookie_file.write_text("same", encoding="utf-8")
     worker.cookie_file = cookie_file
     worker.auth_paused = True
     worker.auth_failures = 3
-    from app.hh_client.cookie_loader import cookie_file_digest
-
     worker._auth_pause_cookie_digest = cookie_file_digest(cookie_file)
+    worker.browser_manager = mocker.AsyncMock()
+    return cookie_file
+
+
+async def test_auth_pause_resumes_on_manual_ui_resume(
+    worker, mocker, fake_session, tmp_path
+):
+    _auth_paused_worker(worker, mocker, tmp_path)
     state_repo = mocker.AsyncMock()
     state_repo.get_for_today.return_value = mocker.Mock(status='active')
     mocker.patch(
@@ -470,8 +477,193 @@ async def test_auth_pause_resumes_on_manual_ui_resume(
     await worker._handle_auth_pause()
 
     verify.assert_awaited_once()
+    state_repo.update_status.assert_awaited_once()
+    assert state_repo.update_status.await_args.args[2] == 'active'
     assert worker.auth_paused is False
     assert worker.auth_failures == 0
+    assert worker._auth_pause_cookie_digest is None
+
+
+async def test_paused_with_manual_override_is_not_auth_pause(
+    worker, mocker, fake_session
+):
+    """paused + manual_override — ручной режим, а не пауза авторизации."""
+    state = mocker.Mock(
+        daily_limit=10,
+        done_count=0,
+        status="paused",
+        pauses=[],
+        manual_override=True,
+        pause_until=None,
+    )
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = state
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    handle = mocker.patch.object(worker, "_handle_auth_pause", AsyncMock())
+    mocker.patch.object(worker, "_interruptible_sleep", AsyncMock())
+    mocker.patch(
+        "app.scheduler.account_worker.get_setting",
+        AsyncMock(return_value='true'),
+    )
+    do_response = mocker.patch.object(worker, "_do_response", AsyncMock())
+
+    worker.auth_paused = False
+    await worker._run_iteration()
+
+    handle.assert_not_awaited()
+    do_response.assert_awaited_once()
+    assert worker.auth_paused is False
+
+
+async def test_pending_new_day_keeps_auth_pause(
+    worker, mocker, fake_session, tmp_path
+):
+    """pending нового дня не снимает паузу авторизации."""
+    _auth_paused_worker(worker, mocker, tmp_path)
+    state = mocker.Mock(status='pending', pause_until=None, manual_override=False)
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = state
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    sleep = mocker.patch.object(worker, "_interruptible_sleep", AsyncMock())
+
+    await worker._handle_auth_pause()
+
+    state_repo.update_status.assert_awaited_once()
+    args, kwargs = state_repo.update_status.await_args
+    assert args[0] == worker.account_id
+    assert args[2] == 'paused'
+    assert kwargs == {'pause_until': None, 'manual_override': False}
+    assert worker.auth_paused is True
+    sleep.assert_awaited_once()
+
+
+async def test_missing_state_new_day_keeps_auth_pause(
+    worker, mocker, fake_session, tmp_path
+):
+    """Отсутствующий state нового дня создаётся в paused, а не active."""
+    _auth_paused_worker(worker, mocker, tmp_path)
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = None
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    ensure = mocker.patch(
+        "app.scheduler.account_worker.ensure_daily_state", AsyncMock()
+    )
+    sleep = mocker.patch.object(worker, "_interruptible_sleep", AsyncMock())
+
+    await worker._handle_auth_pause()
+
+    ensure.assert_awaited_once()
+    assert ensure.await_args.kwargs['status'] == 'paused'
+    assert worker.auth_paused is True
+    sleep.assert_awaited_once()
+
+
+@pytest.mark.parametrize("verify_result", [False, None])
+async def test_cookie_update_failed_verification_keeps_auth_pause(
+    worker, mocker, fake_session, tmp_path, verify_result
+):
+    """Новые cookies без подтверждения авторизации: пауза, без повторного reload."""
+    from app.hh_client.cookie_loader import cookie_file_digest
+
+    cookie_file = tmp_path / "user.txt"
+    cookie_file.write_text("old", encoding="utf-8")
+    worker.cookie_file = cookie_file
+    worker.auth_paused = True
+    worker.auth_failures = 3
+    worker._auth_pause_cookie_digest = "old-digest"
+    worker.browser_manager = mocker.AsyncMock()
+    cookies = [{"name": "hhul", "value": "new"}]
+    load = mocker.patch(
+        "app.scheduler.account_worker.load_cookies_full",
+        return_value=cookies,
+    )
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = mocker.Mock(
+        status='paused', pause_until=None, manual_override=False
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    verify = mocker.patch.object(
+        worker, "_verify_auth_logged_in",
+        AsyncMock(return_value=verify_result),
+    )
+    mocker.patch.object(worker, "_interruptible_sleep", AsyncMock())
+    cookie_file.write_text("new", encoding="utf-8")
+    new_digest = cookie_file_digest(cookie_file)
+
+    await worker._handle_auth_pause()
+
+    assert worker.auth_paused is True
+    assert worker.auth_failures == 3
+    assert worker._auth_pause_cookie_digest == new_digest
+    state_repo.update_status.assert_not_awaited()
+    load.assert_called_once()
+    verify.assert_awaited_once()
+
+    # Повторный тик с теми же cookies не перезагружает их заново.
+    await worker._handle_auth_pause()
+    assert load.call_count == 1
+    assert verify.await_count == 1
+    assert worker.auth_paused is True
+
+
+@pytest.mark.parametrize("manual_override", [False, True])
+async def test_manual_resume_without_auth_confirmation_returns_to_pause(
+    worker, mocker, fake_session, tmp_path, manual_override
+):
+    """Ручной resume (/resume или /manual?enabled=true) без проверки → paused."""
+    _auth_paused_worker(worker, mocker, tmp_path)
+    state = mocker.Mock(
+        status='active', pause_until=None, manual_override=manual_override
+    )
+    state_repo = mocker.AsyncMock()
+    state_repo.get_for_today.return_value = state
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository",
+        return_value=state_repo,
+    )
+    mocker.patch.object(
+        worker, "_verify_auth_logged_in", AsyncMock(return_value=False)
+    )
+    sleep = mocker.patch.object(worker, "_interruptible_sleep", AsyncMock())
+
+    await worker._handle_auth_pause()
+
+    state_repo.update_status.assert_awaited_once()
+    args, kwargs = state_repo.update_status.await_args
+    assert args[0] == worker.account_id
+    assert args[2] == 'paused'
+    assert kwargs == {'pause_until': None, 'manual_override': False}
+    assert worker.auth_paused is True
+    sleep.assert_awaited_once()
+
+
+async def test_verify_auth_logged_in_checks_new_page(worker, mocker):
+    page = mocker.AsyncMock()
+    worker.context.new_page = mocker.AsyncMock(return_value=page)
+    check = mocker.patch(
+        "app.scheduler.account_worker.is_logged_in",
+        AsyncMock(return_value=True),
+    )
+
+    result = await worker._verify_auth_logged_in()
+
+    assert result is True
+    page.goto.assert_awaited_once()
+    assert page.goto.await_args.args[0] == "https://hh.ru/"
+    check.assert_awaited_once()
+    page.close.assert_awaited_once()
 
 
 def test_setup_account_logger_updates_level_on_reuse(mocker, tmp_path):
