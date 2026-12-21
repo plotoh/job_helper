@@ -12,7 +12,10 @@ from app.config import settings
 from app.db import AsyncSessionLocal
 from app.db.models import Account, Vacancy
 from app.db.repositories.account_repo import AccountRepository
-from app.db.repositories.account_state_repo import AccountStateRepository
+from app.db.repositories.account_state_repo import (
+    AccountStateRepository,
+    is_auth_pause_state,
+)
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 from app.hh_client.cookie_loader import (
@@ -257,15 +260,16 @@ class AccountWorker:
             state_pauses = list(state.pauses) if state.pauses else []
             state_manual_override = bool(state.manual_override)
             state_pause_until = state.pause_until
+            auth_pause_state = is_auth_pause_state(state)
 
         now = msk_now()
 
         # ============================================================
-        # Пауза авторизации/ручная остановка (status='paused' без срока):
+        # Пауза авторизации (status='paused' без срока и без manual_override):
         # не выбираем вакансии и не отправляем отклики, пока cookies не
-        # обновятся (или статус не сменится на active вручную).
+        # обновятся (или статус не сменят на active вручную).
         # ============================================================
-        if state_status == 'paused' and not state_pause_until:
+        if auth_pause_state:
             if not self.auth_paused:
                 self.auth_paused = True
                 self._auth_pause_cookie_digest = cookie_file_digest(
@@ -498,11 +502,14 @@ class AccountWorker:
 
         Задача воркера при этом остаётся живой: замена файла cookies в volume
         или ручное «Обычный режим» в UI автоматически возобновляют аккаунт.
+        Ручной режим (manual_override) сбрасывается: иначе после рестарта
+        аккаунт не попадёт в ветку паузы авторизации.
         """
         today = msk_now().date()
         async with AsyncSessionLocal() as s:
             await AccountStateRepository(s).update_status(
-                self.account_id, today, 'paused', pause_until=None
+                self.account_id, today, 'paused',
+                pause_until=None, manual_override=False,
             )
         self.auth_paused = True
         self._auth_pause_cookie_digest = cookie_file_digest(self.cookie_file)

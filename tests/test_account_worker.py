@@ -401,7 +401,7 @@ async def test_stop_for_auth_review_pauses_account(worker, mocker, fake_session)
 
     args, kwargs = state_repo.update_status.await_args
     assert args[2] == 'paused'
-    assert kwargs == {'pause_until': None}
+    assert kwargs == {'pause_until': None, 'manual_override': False}
     assert worker.auth_paused is True
     # Задача остаётся живой, чтобы подхватить новый файл cookies без рестарта.
     assert not worker.stop_event.is_set()
@@ -551,7 +551,10 @@ async def test_auth_required_pauses_account_immediately(worker, mocker, fake_ses
 
     assert worker.auth_paused is True
     assert state_repo.update_status.await_args.args[2] == "paused"
-    assert state_repo.update_status.await_args.kwargs == {"pause_until": None}
+    assert state_repo.update_status.await_args.kwargs == {
+        "pause_until": None,
+        "manual_override": False,
+    }
     err_repo.add.assert_awaited_once()
     assert err_repo.add.await_args.kwargs["error_type"] == "auth_required"
 
