@@ -408,6 +408,9 @@ class HHResponseService(IResponseService):
                 return ResponseStatus.LAYOUT_DRIFT
 
             kind = state[0]
+            if kind == "wo_soprovod":
+                logger.info("✅ Отклик без письма уже подтверждён hh.ru")
+                return ResponseStatus.WO_SOPROVOD
             if kind == "attach":
                 logger.debug("🔬 [diag] есть кнопка 'Приложить' → _attach_and_verify")
                 return await self._attach_and_verify(page, message)

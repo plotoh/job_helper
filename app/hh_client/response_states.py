@@ -338,6 +338,8 @@ async def detect_pre_response_state(service: HHResponseService, page):
         return ("login_required", None)
     if await service._is_vacancy_archived(page):
         return ("archived", None)
+    if await service._has_response_without_letter_marker(page):
+        return ("wo_soprovod", None)
     attach_btn = await service._find_attach_button(page)
     if attach_btn is not None:
         return ("attach", attach_btn)
