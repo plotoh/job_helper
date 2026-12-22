@@ -354,14 +354,14 @@ class ParsingScheduler:
         фиксируются в ParsingLog (window_index=None) для метрик/алертов.
         """
         logger.info(f"🚀 Принудительный парсинг {pages} страниц")
-        if await self._parsing_breaker_open():
-            logger.error("⛔ Принудительный парсинг пропущен: открыт предохранитель парсинга")
-            return
         if self._cooldown_active():
             logger.warning(
                 "⛔ Принудительный парсинг пропущен: cooldown до %s UTC",
                 self._block_cooldown_until,
             )
+            return
+        if await self._parsing_breaker_open():
+            logger.error("⛔ Принудительный парсинг пропущен: открыт предохранитель парсинга")
             return
         started_at = utc_now_naive()
         total_saved = 0
@@ -518,16 +518,16 @@ class ParsingScheduler:
             raise
 
     async def _run_parsing(self, window_idx: int):
-        if await self._parsing_breaker_open():
-            logger.error(
-                "⛔ Парсинг окна %s пропущен: открыт предохранитель парсинга",
-                window_idx,
-            )
-            return
         if self._cooldown_active():
             logger.info(
                 "Парсинг окна %s пропущен: cooldown после captcha/429 до %s UTC",
                 window_idx, self._block_cooldown_until,
+            )
+            return
+        if await self._parsing_breaker_open():
+            logger.error(
+                "⛔ Парсинг окна %s пропущен: открыт предохранитель парсинга",
+                window_idx,
             )
             return
         logger.info(f"Starting parsing for window {window_idx}")
