@@ -130,11 +130,17 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
         .exists()
     )
 
+    lease_exists = (
+        sa_select(VacancyLease.hh_id)
+        .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .exists()
+    )
+
     stmt = (
         sa_select(Vacancy.hh_id)
-        .join(VacancyLease, VacancyLease.hh_id == Vacancy.hh_id)
         .where(Vacancy.is_actual.is_(True))
         .where(Vacancy.used_count < settings.MAX_USES_PER_VACANCY)
+        .where(lease_exists)
         .where(not_(responded))
         .where(not_(cooldown))
         .where(not_(unconfirmed_anywhere))
