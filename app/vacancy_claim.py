@@ -37,6 +37,26 @@ def _as_utc_naive(now: datetime) -> datetime:
     return now.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def _msk_day_end_utc_naive(moment_utc_naive: datetime) -> datetime:
+    aware = moment_utc_naive.replace(tzinfo=timezone.utc)
+    msk = aware.astimezone(MSK_TZ)
+    end_msk = msk.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return end_msk.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def success_followup_cooldown_until(now: datetime) -> datetime:
+    now_utc = _as_utc_naive(now)
+    hours = int(getattr(settings, "SUCCESS_FOLLOWUP_COOLDOWN_HOURS", 72))
+    return now_utc + timedelta(hours=max(0, hours))
+
+
+def failure_cooldown_until(now: datetime) -> datetime:
+    """24h + запрет того же календарного дня МСК (issue #11)."""
+    now_utc = _as_utc_naive(now)
+    hours = int(getattr(settings, "ACCOUNT_VACANCY_COOLDOWN_HOURS", 24))
+    return max(now_utc + timedelta(hours=max(0, hours)), _msk_day_end_utc_naive(now_utc))
+
+
 def _freshness_expr(now_utc: datetime):
     # Freshness relative to injected now (not DB CURRENT_TIMESTAMP).
     return case(
@@ -152,6 +172,13 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
         .exists()
     )
 
+    lease_success_limit_reached = (
+        sa_select(VacancyLease.hh_id)
+        .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .where(VacancyLease.confirmed_success_count >= settings.MAX_USES_PER_VACANCY)
+        .exists()
+    )
+
     stmt = (
         sa_select(Vacancy.hh_id)
         .where(Vacancy.is_actual.is_(True))
@@ -163,6 +190,7 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
         .where(not_(lease_manual_review))
         .where(not_(lease_next_attempt_block))
         .where(not_(lease_claim_active))
+        .where(not_(lease_success_limit_reached))
         .order_by(Vacancy.score.desc(), freshness_expr.desc(), Vacancy.created_at.desc(), Vacancy.hh_id.asc())
     )
     return stmt
@@ -379,6 +407,76 @@ async def record_attempt(
             claimed_at=None,
             claim_lease_until=None,
         )
+        .returning(VacancyLease.hh_id)
+    )
+    updated = (await session.execute(stmt)).scalar_one_or_none()
+    if commit:
+        await session.commit()
+    return updated is not None
+
+
+async def apply_confirmed_success(
+    session: AsyncSession,
+    *,
+    hh_id: str,
+    now: datetime,
+    commit: bool = False,
+) -> bool:
+    """Подтверждённый успех: source-of-truth в vacancy_lease + legacy mirror used_count (issue #11)."""
+    now_utc = _as_utc_naive(now)
+    next_attempt = success_followup_cooldown_until(now_utc)
+    stmt = (
+        update(VacancyLease)
+        .where(VacancyLease.hh_id == hh_id)
+        .values(
+            confirmed_success_count=VacancyLease.confirmed_success_count + 1,
+            next_attempt_at=next_attempt,
+            claimed_by_account_id=None,
+            claimed_at=None,
+            claim_lease_until=None,
+        )
+        .returning(VacancyLease.confirmed_success_count)
+    )
+    result = await session.execute(stmt)
+    new_count = result.scalar_one_or_none()
+    if not isinstance(new_count, int):
+        if commit:
+            await session.commit()
+        return False
+
+    # Vacancy.used_count — legacy mirror, not source of truth (issue #11).
+    await session.execute(
+        update(Vacancy)
+        .where(Vacancy.hh_id == hh_id)
+        .values(used_count=int(new_count))
+        .execution_options(synchronize_session=False)
+    )
+    if int(new_count) >= int(settings.MAX_USES_PER_VACANCY):
+        await session.execute(
+            update(Vacancy)
+            .where(Vacancy.hh_id == hh_id)
+            .values(is_actual=False)
+            .execution_options(synchronize_session=False)
+        )
+    if commit:
+        await session.commit()
+    return True
+
+
+async def apply_failure_cooldown(
+    session: AsyncSession,
+    *,
+    hh_id: str,
+    now: datetime,
+    commit: bool = False,
+) -> bool:
+    """24ч + запрет того же дня МСК после failed/already_responded/ручного возврата (issue #11)."""
+    now_utc = _as_utc_naive(now)
+    next_attempt = failure_cooldown_until(now_utc)
+    stmt = (
+        update(VacancyLease)
+        .where(VacancyLease.hh_id == hh_id)
+        .values(next_attempt_at=next_attempt)
         .returning(VacancyLease.hh_id)
     )
     updated = (await session.execute(stmt)).scalar_one_or_none()

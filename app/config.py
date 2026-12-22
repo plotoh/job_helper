@@ -81,7 +81,9 @@ class Settings(BaseSettings):
     # Предохранитель дрейфа: N подряд layout_drift одного критического селектора.
     SELECTOR_DRIFT_BREAKER_THRESHOLD: int = 3
     VACANCY_TTL_DAYS: int = 45
-    MAX_USES_PER_VACANCY: int = 2
+    MAX_USES_PER_VACANCY: int = 3
+    SUCCESS_FOLLOWUP_COOLDOWN_HOURS: int = 72
+    ACCOUNT_VACANCY_COOLDOWN_HOURS: int = 24
     ERROR_REPORT_HOUR: int = 19
     ERROR_REPORT_MINUTE: int = 0
     # Пусто = писать rejected-логи в LOGS_DIR (не разъезжается при смене каталога).
