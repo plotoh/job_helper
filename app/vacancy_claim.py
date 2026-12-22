@@ -260,17 +260,10 @@ async def select_and_claim(
                     VacancyLease.claim_lease_until <= now_utc,
                 )
             )
-            .where(
-                VacancyLease.hh_id.in_(
-                    sa_select(VacancyLease.hh_id)
-                    .where(VacancyLease.hh_id == hh_id)
-                    .with_for_update(skip_locked=True)
-                )
-            )
             .values(
                 claimed_by_account_id=account_id,
                 claimed_at=now_utc,
-                # Короткое claim-окно; heartbeat продлевает его (issue #10).
+                # 45-min claim lease; heartbeat extends it (issue #10).
                 claim_lease_until=now_utc + timedelta(minutes=lease_minutes),
             )
             .returning(VacancyLease.hh_id)
