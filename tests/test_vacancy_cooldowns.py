@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+﻿from datetime import date, datetime
 
 import pytest
 
@@ -68,6 +68,8 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
 
     # before 72h - blocked globally
     await session.commit()
+    session.add(AccountDailyState(account_id=1, date_msk=date(2026, 1, 5), applied_count=0, daily_limit=100))
+    await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
     async with maker() as s_blocked:
@@ -75,26 +77,8 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
         assert blocked is None
 
     # after 72h - available again (cooldown elapsed)
-    async with maker() as s3:
-        from app.vacancy_claim import (
-            _as_utc_naive,
-            _eligible_vacancy_ids_stmt,
-            _remaining_limit,
-            _resolve_primary,
-            _today_msk,
-            release_expired_claims,
-        )
-        now = _utc(2026, 1, 5, 10, 0, 1)
-        now_utc = _as_utc_naive(now)
-        await release_expired_claims(s3, now=now_utc, commit=False)
-        today_msk = _today_msk(now_utc)
-        ok, rem = await _remaining_limit(s3, 1, today_msk)
-        primary = await _resolve_primary(s3)
-        is_primary = primary is not None and primary.id == 1
-        cands = list((await s3.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=now_utc).limit(100))).scalars().all())
-        print('DIAG ok/rem=', ok, rem, 'primary=', primary.id if primary else None, 'is_primary=', is_primary, 'cands=', cands)
-        allowed = await select_and_claim(s3, account_id=1, now=now)
-        print('DIAG allowed=', allowed)
+    async with maker() as s2:
+        allowed = await select_and_claim(s2, account_id=1, now=_utc(2026, 1, 5, 10, 0, 1))
         assert allowed is not None
         assert allowed.hh_id == "v1"
 
@@ -129,6 +113,7 @@ async def test_failed_cooldown_24h_and_same_msk_day(session, monkeypatch):
     assert lease.next_attempt_at == _utc(2026, 1, 3, 10, 0, 0)
 
     # same MSK day / before cooldown - blocked
+    session.add(AccountDailyState(account_id=2, date_msk=date(2026, 1, 3), applied_count=0, daily_limit=100))
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
@@ -259,6 +244,7 @@ async def test_manual_returned_sets_cooldown_from_decision_and_blocks_same_day(s
     assert lease is not None
     assert lease.next_attempt_at == _utc(2026, 1, 3, 10, 0, 0)
 
+    session.add(AccountDailyState(account_id=1, date_msk=date(2026, 1, 3), applied_count=0, daily_limit=100))
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
