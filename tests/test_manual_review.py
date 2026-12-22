@@ -183,7 +183,8 @@ async def test_get_protected_unconfirmed_artifact_paths(session):
 @pytest.mark.asyncio
 async def test_manual_returned_cooldown_blocks_then_allows_selection(session):
     err = await _seed_unconfirmed(session)
-    now = _utc(2026, 1, 2, 20, 0, 0)
+    from app.utils.time_utils import utc_now_naive
+    now = utc_now_naive()
     result = await apply_manual_returned(session, error_id=err.id, now_utc=now)
     assert result.ok is True
 
@@ -194,7 +195,7 @@ async def test_manual_returned_cooldown_blocks_then_allows_selection(session):
     assert got is None
 
     av = (await session.execute(select(AccountVacancy).where(AccountVacancy.hh_id == "123"))).scalar_one()
-    av.cooldown_until = _utc(2026, 1, 1)
+    av.cooldown_until = now - timedelta(hours=1)
     await session.commit()
     got2 = await repo.get_random_unresponded(
         account_id=1, include_junior=False, include_senior=False, skip_test_required_by_others=False
