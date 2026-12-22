@@ -1,6 +1,7 @@
 ﻿from datetime import datetime
 
 import pytest
+from sqlalchemy import select
 
 from app.db.models import Account, AccountDailyState, AccountVacancy, Vacancy, VacancyLease
 from app.manual_review import apply_manual_returned
@@ -72,7 +73,12 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
 
     # after 72h - available again (cooldown elapsed)
     session.expire_all()
+    lease = await session.get(VacancyLease, "v1")
+    vac = await session.get(Vacancy, "v1")
+    print('DIAG success lease=', lease.__dict__ if lease else None)
+    print('DIAG success vac=', vac.__dict__ if vac else None)
     allowed = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 5, 10, 0, 0))
+    print('DIAG success allowed=', allowed)
     assert allowed is not None
     assert allowed.hh_id == "v1"
 
@@ -112,7 +118,14 @@ async def test_failed_cooldown_24h_and_same_msk_day(session, monkeypatch):
 
     # after cooldown - allowed for another account (acc1 already terminal for this vacancy)
     session.expire_all()
+    lease = await session.get(VacancyLease, "v1")
+    vac = await session.get(Vacancy, "v1")
+    av1 = (await session.execute(select(AccountVacancy).where(AccountVacancy.account_id==1, AccountVacancy.hh_id=='v1'))).scalar_one_or_none()
+    print('DIAG failed lease=', lease.__dict__ if lease else None)
+    print('DIAG failed vac=', vac.__dict__ if vac else None)
+    print('DIAG failed av1=', av1.__dict__ if av1 else None)
     allowed = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 3, 10, 0, 0))
+    print('DIAG failed allowed=', allowed)
     assert allowed is not None
     assert allowed.hh_id == "v1"
 
@@ -236,7 +249,14 @@ async def test_manual_returned_sets_cooldown_from_decision_and_blocks_same_day(s
     blocked = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 2, 20, 0, 0))
     assert blocked is None
     session.expire_all()
+    lease = await session.get(VacancyLease, "v1")
+    av1 = (await session.execute(select(AccountVacancy).where(AccountVacancy.account_id==1, AccountVacancy.hh_id=='v1'))).scalar_one_or_none()
+    print('DIAG manual lease=', lease.__dict__ if lease else None)
+    print('DIAG manual av1=', av1.__dict__ if av1 else None)
+    err_row = await session.get(ResponseError, err.id)
+    print('DIAG manual err=', err_row.__dict__ if err_row else None)
     allowed = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 3, 10, 0, 0))
+    print('DIAG manual allowed=', allowed)
     assert allowed is not None
 
 
