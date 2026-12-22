@@ -19,6 +19,7 @@ from app.db import (
 )
 from app.db.repositories.search_filter_repo import SearchFilterRepository
 from app.hh_client.detail_parser import HHVacancyDetailParser
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.layout_drift import LayoutDriftError
 from app.hh_client.list_parser import HHVacancyListParser, ParsingBlockedError
 from app.hh_client.vacancy_filter import VacancyFilter
@@ -592,7 +593,7 @@ class ParsingScheduler:
             await self._mark_parsing_failed(
                 log_id,
                 error=str(e),
-                error_type="exception",
+                error_type=ResponseErrorType.EXCEPTION.value,
                 vacancies_found=total_saved,
             )
         finally:

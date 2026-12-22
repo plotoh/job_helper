@@ -22,6 +22,7 @@ from app.hh_client.cookie_loader import (
     cookie_file_digest,
     load_cookies_full,
 )
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.hh_response import HHResponseService
 from app.hh_client.message_generator import generate_message
 from app.hh_client.response_states import is_logged_in
@@ -464,7 +465,9 @@ class AccountWorker:
         # auth_unknown — не сбой среды, а неопределённая авторизация: хватит
         # одного повтора, чтобы не жечь вакансию вслепую (см. _do_response).
         max_attempts = (
-            2 if error_type == "auth_unknown" else settings.MAX_RESPONSE_ATTEMPTS
+            2
+            if error_type == ResponseErrorType.AUTH_UNKNOWN.value
+            else settings.MAX_RESPONSE_ATTEMPTS
         )
         exhausted = False
         async with AsyncSessionLocal() as s2:
@@ -477,7 +480,7 @@ class AccountWorker:
                 error_type=error_type, commit=False,
             )
             exhausted = attempts + 1 >= max_attempts
-            if error_type == "auth_unknown":
+            if error_type == ResponseErrorType.AUTH_UNKNOWN.value:
                 # Оставляем pending: после TTL вакансию можно будет взять
                 # снова, когда аккаунт вернётся после проверки cookies.
                 retry_status = PENDING_STATUS
@@ -741,12 +744,13 @@ class AccountWorker:
         except Exception as e:
             self.log.exception("exception during response")
             await self._handle_transient_failure(
-                v_id, v_title, v_url, error_type='exception', details=str(e)
+                v_id, v_title, v_url,
+                error_type=ResponseErrorType.EXCEPTION.value, details=str(e)
             )
             return
 
         if result.transient:
-            error_type = result.error_type or 'exception'
+            error_type = result.error_type or ResponseErrorType.EXCEPTION.value
             self.log.warning(
                 f"🔁 transient failure на {v_id}: {result.details}"
             )
@@ -755,7 +759,7 @@ class AccountWorker:
                 error_type=error_type,
                 details=result.details,
             )
-            if error_type == 'auth_unknown':
+            if error_type == ResponseErrorType.AUTH_UNKNOWN.value:
                 self.auth_failures += 1
                 if exhausted or self.auth_failures >= 3:
                     # Вакансия осталась pending (не failed) — не теряем её.

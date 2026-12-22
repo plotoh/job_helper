@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import stats as db_stats
 from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
 from app.web.deps import get_session
@@ -144,7 +145,7 @@ async def metrics(session: AsyncSession = Depends(get_session)):
     errors_last_hour = await db_stats.errors_since(session, hour_ago)
     unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     auth_errors_last_hour = await db_stats.errors_since(
-        session, hour_ago, error_type="auth_required"
+        session, hour_ago, error_type=ResponseErrorType.AUTH_REQUIRED.value
     )
     last_parsing = await db_stats.last_parsing_at(session)
     parsing_age = (

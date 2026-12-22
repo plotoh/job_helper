@@ -11,6 +11,7 @@ import logging
 from playwright.async_api import BrowserContext
 
 from app.hh_client import debug_dump, page_utils, response_actions, response_states
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.interfaces import IResponseService
 from app.hh_client.response_errors import (
     AuthUndeterminedError,
@@ -231,7 +232,7 @@ class HHResponseService(IResponseService):
             logger.error("❓ Авторизация не определена: %s", e)
             return ResponseResult(
                 status=ResponseStatus.FAILED,
-                error_type="auth_unknown",
+                error_type=ResponseErrorType.AUTH_UNKNOWN.value,
                 details=str(e),
                 transient=True,
                 screenshot=self._last_debug_screenshot,
@@ -240,7 +241,7 @@ class HHResponseService(IResponseService):
             logger.error("❌ Транзиентный сбой отклика: %s", e)
             return ResponseResult(
                 status=ResponseStatus.FAILED,
-                error_type="exception",
+                error_type=ResponseErrorType.EXCEPTION.value,
                 details=str(e),
                 transient=True,
                 screenshot=self._last_debug_screenshot,
@@ -252,7 +253,7 @@ class HHResponseService(IResponseService):
             return ResponseResult(
                 status=ResponseStatus.FAILED,
                 raw_status=raw,
-                error_type="unknown_status",
+                error_type=ResponseErrorType.UNKNOWN_STATUS.value,
                 details=f"unknown status: {raw!r}",
                 screenshot=self._last_debug_screenshot,
             )

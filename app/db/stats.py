@@ -18,8 +18,12 @@ from app.db.models import (
     ResponseError,
     Vacancy,
 )
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
-from app.hh_client.response_status import SUCCESS_STATUSES
+from app.hh_client.response_status import SUCCESS_STATUSES, ResponseStatus
+
+_UNKNOWN_STATUS = ResponseStatus.OUTCOME_UNKNOWN.value
+_UNCONFIRMED_STATUS = ResponseStatus.UNCONFIRMED.value
 
 # outcome_unknown — не ошибка, а отдельная категория (у неё свой счётчик).
 # unconfirmed — тоже не ошибка для алерта доли ошибок (отдельная метрика/счётчик).
@@ -27,13 +31,10 @@ from app.hh_client.response_status import SUCCESS_STATUSES
 NOT_UNKNOWN_ERROR = or_(
     ResponseError.error_type.is_(None),
     and_(
-        ResponseError.error_type != "outcome_unknown",
-        ResponseError.error_type != "unconfirmed",
+        ResponseError.error_type != ResponseErrorType.OUTCOME_UNKNOWN.value,
+        ResponseError.error_type != ResponseErrorType.UNCONFIRMED.value,
     ),
 )
-
-_UNKNOWN_STATUS = "outcome_unknown"
-_UNCONFIRMED_STATUS = "unconfirmed"
 
 
 def unknown_rate(success_count: int, unknown_count: int) -> float:
@@ -161,7 +162,11 @@ async def accounts_daily_breakdown(
         .all()
     }
 
-    counted_statuses = set(SUCCESS_STATUSES) | {_UNKNOWN_STATUS, _UNCONFIRMED_STATUS, "test_required"}
+    counted_statuses = set(SUCCESS_STATUSES) | {
+        _UNKNOWN_STATUS,
+        _UNCONFIRMED_STATUS,
+        ResponseStatus.TEST_REQUIRED.value,
+    }
     response_counts: Dict[Tuple[int, str], int] = {}
     for account_id, status, count in (
         await session.execute(
@@ -206,7 +211,7 @@ def responses_for_account(
     )
     unknown = response_counts.get((account_id, _UNKNOWN_STATUS), 0)
     unconfirmed = response_counts.get((account_id, _UNCONFIRMED_STATUS), 0)
-    tests = response_counts.get((account_id, "test_required"), 0)
+    tests = response_counts.get((account_id, ResponseStatus.TEST_REQUIRED.value), 0)
     return success, unknown, unconfirmed, tests
 
 
@@ -219,4 +224,6 @@ async def unconfirmed_count_since(
     unconfirmed_today: он считается по AccountVacancy.response_status в
     accounts_daily_breakdown/responses_for_account.
     """
-    return await errors_since(session, since, error_type=_UNCONFIRMED_STATUS)
+    return await errors_since(
+        session, since, error_type=ResponseErrorType.UNCONFIRMED.value
+    )

@@ -7,6 +7,7 @@
 from dataclasses import dataclass
 from typing import Optional
 
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.response_status import (
     SUCCESS_STATUSES,
     ResponseStatus,
@@ -45,24 +46,24 @@ def outcome_effects(
     if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
         return OutcomeEffects(
             increment_done=True,
-            error_type="outcome_unknown",
+            error_type=ResponseErrorType.OUTCOME_UNKNOWN.value,
             error_text="нет маркера успеха: результат отклика неизвестен",
         )
 
     if status_value == ResponseStatus.FAILED.value:
         if raw_status and raw_status != ResponseStatus.FAILED.value:
             return OutcomeEffects(
-                error_type="unknown_status",
+                error_type=ResponseErrorType.UNKNOWN_STATUS.value,
                 error_text=f"unknown status: {raw_status!r}",
             )
         return OutcomeEffects(
-            error_type="response_failed",
+            error_type=ResponseErrorType.RESPONSE_FAILED.value,
             error_text="response_failed",
         )
 
     if status_value == ResponseStatus.AUTH_REQUIRED.value:
         return OutcomeEffects(
-            error_type="auth_required",
+            error_type=ResponseErrorType.AUTH_REQUIRED.value,
             error_text="auth_required: cookies expired",
         )
 
@@ -72,7 +73,7 @@ def outcome_effects(
     if status_value == ResponseStatus.UNCONFIRMED.value:
         return OutcomeEffects(
             increment_done=True,
-            error_type="unconfirmed",
+            error_type=ResponseErrorType.UNCONFIRMED.value,
             error_text="unconfirmed: отклик не подтверждён, требуется ручной разбор",
         )
 

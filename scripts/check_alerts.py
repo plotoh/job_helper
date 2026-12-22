@@ -27,6 +27,7 @@ from sqlalchemy import select
 from app.db import AsyncSessionLocal
 from app.db import stats as db_stats
 from app.db.models import ResponseError
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, utc_now_naive
 
@@ -106,7 +107,7 @@ async def _collect() -> tuple[list[dict], dict]:
         })
 
     if len(recent_types) >= AUTH_STREAK and all(
-        t == "auth_required" for t in recent_types
+        t == ResponseErrorType.AUTH_REQUIRED.value for t in recent_types
     ):
         alerts.append({
             "code": "auth_required_streak",
