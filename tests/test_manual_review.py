@@ -21,6 +21,7 @@ def _utc(y, m, d, hh=12, mm=0, ss=0):
 async def _seed_unconfirmed(session, *, hh_id="123", account_id=1, error_id=None):
     session.add(Account(id=account_id, tg_username=f"u{account_id}", resume_id="r1"))
     session.add(Vacancy(hh_id=hh_id, title="T", url=f"https://hh.ru/vacancy/{hh_id}"))
+    await session.flush()
     session.add(
         AccountVacancy(
             account_id=account_id,
@@ -49,6 +50,7 @@ async def test_unconfirmed_blocks_vacancy_for_all_accounts(session):
     session.add(Account(id=1, tg_username="u1", resume_id="r1"))
     session.add(Account(id=2, tg_username="u2", resume_id="r2"))
     session.add(Vacancy(hh_id="123", title="T", url="https://hh.ru/vacancy/123"))
+    await session.flush()
     session.add(
         AccountVacancy(
             account_id=1,
@@ -162,6 +164,7 @@ async def test_get_protected_unconfirmed_artifact_paths(session):
     session.add(Vacancy(hh_id="1", title="T1", url="u1"))
     session.add(Vacancy(hh_id="2", title="T2", url="u2"))
     session.add(Vacancy(hh_id="3", title="T3", url="u3"))
+    await session.flush()
     # unresolved - protected
     session.add(ResponseError(account_id=1, vacancy_id="1", error_text="x", error_type="unconfirmed", artifacts_json=["a.png"], resolved_at=None))
     # resolved recently - protected

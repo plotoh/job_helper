@@ -39,6 +39,7 @@ async def _seed(factory):
     async with factory() as session:
         session.add(Account(id=1, tg_username="u1", resume_id="r1"))
         session.add(Vacancy(hh_id="123", title="Vac", url="https://hh.ru/vacancy/123"))
+        await session.flush()
         session.add(
             AccountVacancy(
                 account_id=1,

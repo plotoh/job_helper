@@ -95,6 +95,12 @@ def classify_schema(
         {"updated_at", "profile_version", "profile_fingerprint"}
     )
     baseline_columns["parsing_log"].difference_update({"error_type", "selector"})
+    baseline_columns["account_vacancy"].difference_update(
+        {"manual_confirmed", "cooldown_until"}
+    )
+    baseline_columns["response_errors"].difference_update(
+        {"artifacts_json", "resolved_at", "resolution", "resolution_note"}
+    )
     baseline_missing = [
         f"{table}.{column}"
         for table, cols in baseline_columns.items()
