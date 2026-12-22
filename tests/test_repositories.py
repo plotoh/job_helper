@@ -138,7 +138,7 @@ async def test_stats_helpers_for_wo_soprovod_and_response_layout_drift(
 ):
     from datetime import timedelta
 
-    from app.db.models import AccountVacancy
+    from app.db.models import AccountVacancy, Vacancy
     from app.db.stats import (
         response_layout_drift_since,
         responses_for_account,
@@ -151,6 +151,13 @@ async def test_stats_helpers_for_wo_soprovod_and_response_layout_drift(
     await repo.add(
         test_account.id, test_vacancy.hh_id, "drift", "layout_drift"
     )
+    vacancy_with_letter = Vacancy(
+        hh_id="with-letter",
+        title="With letter",
+        url="https://hh.ru/vacancy/with-letter",
+    )
+    session.add(vacancy_with_letter)
+    await session.flush()
     session.add_all([
         AccountVacancy(
             account_id=test_account.id,
@@ -161,7 +168,7 @@ async def test_stats_helpers_for_wo_soprovod_and_response_layout_drift(
         ),
         AccountVacancy(
             account_id=test_account.id,
-            hh_id="with-letter",
+            hh_id=vacancy_with_letter.hh_id,
             responded=True,
             response_status="success",
             response_date=now,
