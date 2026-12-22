@@ -51,7 +51,9 @@ from app.vacancy_claim import (
     claim_lease_minutes,
     claim_specific_vacancy,
     heartbeat_claim,
+    is_attempt_fact_status,
     record_attempt,
+    release_claim,
 )
 
 logger = logging.getLogger(__name__)
@@ -503,15 +505,23 @@ class AccountWorker:
                 self.account_id, v_id, status=retry_status, commit=False
             )
             try:
-                await record_attempt(
-                    s2,
-                    hh_id=v_id,
-                    account_id=self.account_id,
-                    now=utc_now_naive(),
-                    commit=False,
-                )
+                if is_attempt_fact_status(retry_status):
+                    await record_attempt(
+                        s2,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        now=utc_now_naive(),
+                        commit=False,
+                    )
+                else:
+                    await release_claim(
+                        s2,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        commit=False,
+                    )
             except Exception:
-                self.log.warning(f"?? ??????? ???????? attempt ??? {v_id}", exc_info=True)
+                self.log.warning(f"?? ??????? ???????? claim-?????? ??? {v_id}", exc_info=True)
             await s2.commit()
         self.log.warning(
             f"🔁 вакансия {v_id}: попытка {attempts + 1}/{max_attempts}, "
@@ -725,31 +735,6 @@ class AccountWorker:
             except Exception:
                 self.log.warning(f"Claim heartbeat failed for {hh_id}", exc_info=True)
 
-    async def _claim_selected_vacancy(self, hh_id: str) -> None:
-        try:
-            async with AsyncSessionLocal() as session:
-                await claim_specific_vacancy(
-                    session,
-                    hh_id=hh_id,
-                    account_id=self.account_id,
-                    now=utc_now_naive(),
-                    commit=True,
-                )
-        except Exception:
-            self.log.warning(f"Не удалось выставить claim-аренду для {hh_id}", exc_info=True)
-
-    async def _record_vacancy_attempt(self, hh_id: str) -> None:
-        try:
-            async with AsyncSessionLocal() as session:
-                await record_attempt(
-                    session,
-                    hh_id=hh_id,
-                    account_id=self.account_id,
-                    now=utc_now_naive(),
-                    commit=True,
-                )
-        except Exception:
-            self.log.warning(f"Не удалось записать attempt для {hh_id}", exc_info=True)
 
     async def _do_response(self, daily_limit: int, today):
         """
@@ -883,15 +868,23 @@ class AccountWorker:
             error_repo = ResponseErrorRepository(s3)
             state_repo = AccountStateRepository(s3)
             try:
-                await record_attempt(
-                    s3,
-                    hh_id=v_id,
-                    account_id=self.account_id,
-                    now=utc_now_naive(),
-                    commit=False,
-                )
+                if is_attempt_fact_status(status_value):
+                    await record_attempt(
+                        s3,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        now=utc_now_naive(),
+                        commit=False,
+                    )
+                else:
+                    await release_claim(
+                        s3,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        commit=False,
+                    )
             except Exception:
-                self.log.warning(f"Не удалось записать attempt для {v_id}", exc_info=True)
+                self.log.warning(f"?? ??????? ???????? claim-?????? ??? {v_id}", exc_info=True)
 
             if effects.increment_used:
                 await vacancy_repo.increment_used_count(v_id, commit=False)

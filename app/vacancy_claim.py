@@ -312,6 +312,52 @@ async def release_expired_claims(
     return released
 
 
+ATTEMPT_FACT_STATUSES = frozenset({
+    ResponseStatus.SUCCESS.value,
+    ResponseStatus.WO_SOPROVOD.value,
+    "manual_confirmed",
+    ResponseStatus.FAILED.value,
+    ResponseStatus.UNCONFIRMED.value,
+})
+
+
+def is_attempt_fact_status(status: str | None) -> bool:
+    """Статус считается фактической попыткой по доменной модели (GLOSSARY/ADR-0001)."""
+    return status in ATTEMPT_FACT_STATUSES
+
+
+async def release_claim(
+    session: AsyncSession,
+    *,
+    hh_id: str,
+    account_id: int | None = None,
+    now: datetime | None = None,
+    commit: bool = False,
+) -> bool:
+    """Снимает claim-аренду без фиксации факта попытки (issue #10)."""
+    stmt = update(VacancyLease).where(VacancyLease.hh_id == hh_id)
+    if account_id is not None:
+        stmt = stmt.where(VacancyLease.claimed_by_account_id == account_id)
+    if now is not None:
+        now_utc = _as_utc_naive(now)
+        stmt = stmt.where(
+            or_(
+                VacancyLease.claim_lease_until.is_(None),
+                VacancyLease.claim_lease_until > now_utc,
+                VacancyLease.claimed_by_account_id == account_id,
+            )
+        )
+    stmt = stmt.values(
+        claimed_by_account_id=None,
+        claimed_at=None,
+        claim_lease_until=None,
+    ).returning(VacancyLease.hh_id)
+    updated = (await session.execute(stmt)).scalar_one_or_none()
+    if commit:
+        await session.commit()
+    return updated is not None
+
+
 async def record_attempt(
     session: AsyncSession,
     *,
