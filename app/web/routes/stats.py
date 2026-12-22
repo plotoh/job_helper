@@ -36,12 +36,16 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
     responses_success, responses_unknown = await db_stats.responses_today(
         session, start_of_day
     )
+    wo_soprovod_today = await db_stats.wo_soprovod_today(session, start_of_day)
     errors_today_total = await db_stats.errors_since(session, start_of_day)
     unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     parsing_failures_today = await db_stats.parsing_failures_since(
         session, start_of_day
     )
     parsing_layout_drift_today = db_stats.count_layout_drift(parsing_failures_today)
+    response_layout_drift_today = await db_stats.response_layout_drift_since(
+        session, start_of_day
+    )
 
     states, response_counts, error_counts = await db_stats.accounts_daily_breakdown(
         session, today, start_of_day
@@ -68,6 +72,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
             "manual_override": bool(state.manual_override) if state else False,
             "auth_paused": is_auth_pause_state(state),
             "responses_today": resp_acc.success,
+            "wo_soprovod_today": resp_acc.wo_soprovod,
             "unknown_today": resp_acc.unknown,
             "unconfirmed_today": resp_acc.unconfirmed,
             "tests_today": resp_acc.tests,
@@ -79,6 +84,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         "vacancies_actual": actual_vacancies,
         "accounts_total": total_accounts,
         "responses_today": responses_success,
+        "wo_soprovod_today": wo_soprovod_today,
         "unknown_today": responses_unknown,
         "unconfirmed_today": unconfirmed_today,
         "unknown_rate_today": round(
@@ -86,6 +92,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         ),
         "errors_today": errors_today_total,
         "parsing_layout_drift_today": parsing_layout_drift_today,
+        "response_layout_drift_today": response_layout_drift_today,
         "accounts": accounts_data,
     }
 
@@ -142,6 +149,7 @@ async def metrics(session: AsyncSession = Depends(get_session)):
     responses_success, responses_unknown = await db_stats.responses_today(
         session, start_of_day
     )
+    wo_soprovod_today = await db_stats.wo_soprovod_today(session, start_of_day)
     errors_last_hour = await db_stats.errors_since(session, hour_ago)
     unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     auth_errors_last_hour = await db_stats.errors_since(
@@ -156,6 +164,9 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         session, start_of_day
     )
     parsing_layout_drift_today = db_stats.count_layout_drift(parsing_failures_today)
+    response_layout_drift_today = await db_stats.response_layout_drift_since(
+        session, start_of_day
+    )
 
     lines = [
         "# HELP hhparser_accounts_total Количество аккаунтов",
@@ -166,6 +177,8 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         "# TYPE hhparser_responses_today gauge",
         f'hhparser_responses_today{{outcome="success"}} {responses_success}',
         f'hhparser_responses_today{{outcome="unknown"}} {responses_unknown}',
+        "# TYPE hhparser_wo_soprovod_today gauge",
+        f"hhparser_wo_soprovod_today {wo_soprovod_today}",
         "# TYPE hhparser_unconfirmed_today gauge",
         f"hhparser_unconfirmed_today {unconfirmed_today}",
         "# TYPE hhparser_outcome_unknown_rate_today gauge",
@@ -179,6 +192,8 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         f"hhparser_last_parsing_age_seconds {parsing_age:.0f}",
         "# TYPE hhparser_parsing_layout_drift_today gauge",
         f"hhparser_parsing_layout_drift_today {parsing_layout_drift_today}",
+        "# TYPE hhparser_response_layout_drift_today gauge",
+        f"hhparser_response_layout_drift_today {response_layout_drift_today}",
         "# TYPE hhparser_parsing_failures_today gauge",
         *[
             "hhparser_parsing_failures_today{"

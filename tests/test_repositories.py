@@ -128,6 +128,45 @@ async def test_errors_since_counts_null_error_type(
     assert await unconfirmed_count_since(session, since) == 1
 
 
+async def test_stats_helpers_for_wo_soprovod_and_response_layout_drift(
+    session: AsyncSession, test_account, test_vacancy
+):
+    from datetime import timedelta
+
+    from app.db.models import AccountVacancy
+    from app.db.stats import (
+        response_layout_drift_since,
+        responses_for_account,
+        wo_soprovod_today,
+    )
+    from app.utils.time_utils import utc_now_naive
+
+    now = utc_now_naive()
+    repo = ResponseErrorRepository(session)
+    await repo.add(
+        test_account.id, test_vacancy.hh_id, "drift", "layout_drift"
+    )
+    session.add(
+        AccountVacancy(
+            account_id=test_account.id,
+            hh_id=test_vacancy.hh_id,
+            responded=True,
+            response_status="wo_soprovod",
+            response_date=now,
+        )
+    )
+    await session.commit()
+
+    since = now - timedelta(hours=1)
+    assert await wo_soprovod_today(session, since) == 1
+    assert await response_layout_drift_since(session, since) == 1
+    counts = responses_for_account(
+        {(int(test_account.id), "wo_soprovod"): 1}, int(test_account.id)
+    )
+    assert counts.success == 1
+    assert counts.wo_soprovod == 1
+
+
 async def test_mark_completed(session: AsyncSession, test_account):
     repo = AccountStateRepository(session)
     today = date.today()

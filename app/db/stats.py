@@ -83,6 +83,21 @@ async def responses_today(
     return success, unknown
 
 
+async def wo_soprovod_today(
+    session: AsyncSession, start_of_day: datetime
+) -> int:
+    """Подтверждённые отклики без письма (wo_soprovod) с start_of_day."""
+    return (
+        await session.execute(
+            select(func.count()).select_from(AccountVacancy).where(
+                AccountVacancy.response_date >= start_of_day,
+                AccountVacancy.response_status
+                == ResponseStatus.WO_SOPROVOD.value,
+            )
+        )
+    ).scalar() or 0
+
+
 async def errors_since(
     session: AsyncSession, since: datetime, *, error_type: Optional[str] = None
 ) -> int:
@@ -207,6 +222,8 @@ class AccountResponses(NamedTuple):
     unknown: int
     unconfirmed: int
     tests: int
+    # Входит в success, но помечается отдельно от отклика с письмом.
+    wo_soprovod: int = 0
 
 
 def responses_for_account(
@@ -221,11 +238,15 @@ def responses_for_account(
     unknown = response_counts.get((account_id, _UNKNOWN_STATUS), 0)
     unconfirmed = response_counts.get((account_id, _UNCONFIRMED_STATUS), 0)
     tests = response_counts.get((account_id, ResponseStatus.TEST_REQUIRED.value), 0)
+    wo_soprovod = response_counts.get(
+        (account_id, ResponseStatus.WO_SOPROVOD.value), 0
+    )
     return AccountResponses(
         success=success,
         unknown=unknown,
         unconfirmed=unconfirmed,
         tests=tests,
+        wo_soprovod=wo_soprovod,
     )
 
 
@@ -240,4 +261,13 @@ async def unconfirmed_count_since(
     """
     return await errors_since(
         session, since, error_type=ResponseErrorType.UNCONFIRMED.value
+    )
+
+
+async def response_layout_drift_since(
+    session: AsyncSession, since: datetime
+) -> int:
+    """Счётчик дрейфа вёрстки в пайплайне отклика с since (ResponseError)."""
+    return await errors_since(
+        session, since, error_type=LAYOUT_DRIFT_ERROR_TYPE
     )

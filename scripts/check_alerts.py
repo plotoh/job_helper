@@ -12,6 +12,7 @@
     ALERT_UNKNOWN_RATE=0.25
     ALERT_UNKNOWN_MIN_TOTAL=5
     ALERT_LAYOUT_DRIFT_HOURS=24
+    ALERT_RESPONSE_LAYOUT_DRIFT_HOURS=24
 
 Запуск:
     python -m scripts.check_alerts
@@ -39,6 +40,9 @@ ZERO_BY_HOUR = int(os.environ.get("ALERT_ZERO_RESPONSES_BY_HOUR", "12"))
 UNKNOWN_RATE = float(os.environ.get("ALERT_UNKNOWN_RATE", "0.25"))
 UNKNOWN_MIN_TOTAL = int(os.environ.get("ALERT_UNKNOWN_MIN_TOTAL", "5"))
 LAYOUT_DRIFT_HOURS = float(os.environ.get("ALERT_LAYOUT_DRIFT_HOURS", "24"))
+RESPONSE_LAYOUT_DRIFT_HOURS = float(
+    os.environ.get("ALERT_RESPONSE_LAYOUT_DRIFT_HOURS", "24")
+)
 
 # Серия auth_required (и легаси auth_unknown) для ops-уведомления.
 # Не путать с паузой авторизации: она ставится сразу по первому auth_required.
@@ -60,6 +64,9 @@ async def _collect() -> tuple[list[dict], dict]:
         responses_success, responses_unknown = await db_stats.responses_today(
             session, start_of_day
         )
+        responses_wo_soprovod = await db_stats.wo_soprovod_today(
+            session, start_of_day
+        )
 
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
         unconfirmed_today = await db_stats.unconfirmed_count_since(
@@ -76,6 +83,9 @@ async def _collect() -> tuple[list[dict], dict]:
         layout_drift_since = now - timedelta(hours=LAYOUT_DRIFT_HOURS)
         parsing_failures = await db_stats.parsing_failures_since(
             session, layout_drift_since
+        )
+        response_layout_drift_events = await db_stats.response_layout_drift_since(
+            session, now - timedelta(hours=RESPONSE_LAYOUT_DRIFT_HOURS)
         )
 
     parsing_age = (
@@ -112,6 +122,16 @@ async def _collect() -> tuple[list[dict], dict]:
             "message": (
                 f"Дрейф вёрстки парсинга: {layout_drift_events} failed-записей "
                 f"за {LAYOUT_DRIFT_HOURS:g} ч (селекторы: {selectors_text})"
+            ),
+        })
+
+    if response_layout_drift_events:
+        alerts.append({
+            "code": "response_layout_drift",
+            "message": (
+                f"Дрейф вёрстки в откликах: {response_layout_drift_events} "
+                f"записей за {RESPONSE_LAYOUT_DRIFT_HOURS:g} ч — проверьте "
+                "селекторы отклика"
             ),
         })
 
@@ -160,6 +180,7 @@ async def _collect() -> tuple[list[dict], dict]:
             round(parsing_age, 1) if parsing_age is not None else None
         ),
         "responses_today_success": responses_success,
+        "responses_today_wo_soprovod": responses_wo_soprovod,
         "responses_today_unknown": responses_unknown,
         "responses_today_unknown_rate": round(unknown_ratio, 4),
         "response_errors_last_hour": errors_last_hour,
@@ -167,6 +188,7 @@ async def _collect() -> tuple[list[dict], dict]:
         "recent_error_types": list(recent_types),
         "parsing_layout_drift_events": layout_drift_events,
         "parsing_layout_drift_selectors": layout_drift_selectors,
+        "response_layout_drift_events": response_layout_drift_events,
     }
     return alerts, metrics
 

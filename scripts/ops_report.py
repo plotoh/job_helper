@@ -40,11 +40,17 @@ async def _collect() -> dict:
         responses_success, responses_unknown = await db_stats.responses_today(
             session, start_of_day
         )
+        responses_wo_soprovod = await db_stats.wo_soprovod_today(
+            session, start_of_day
+        )
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
         auth_errors_last_hour = await db_stats.errors_since(
             session, hour_ago, error_type=ResponseErrorType.AUTH_REQUIRED.value
         )
         unconfirmed_today = await db_stats.unconfirmed_count_since(
+            session, start_of_day
+        )
+        response_layout_drift_today = await db_stats.response_layout_drift_since(
             session, start_of_day
         )
         last_parsing = await db_stats.last_parsing_at(session)
@@ -55,10 +61,12 @@ async def _collect() -> dict:
         "vacancies_actual": vacancies_actual,
         "responses_today": {
             "success": responses_success,
+            "wo_soprovod": responses_wo_soprovod,
             "unknown": responses_unknown,
         },
         "response_errors_last_hour": errors_last_hour,
         "unconfirmed_today": unconfirmed_today,
+        "response_layout_drift_today": response_layout_drift_today,
         "auth_errors_last_hour": auth_errors_last_hour,
         "last_parsing_at_utc": last_parsing.isoformat() if last_parsing else None,
         "last_parsing_age_seconds": (
