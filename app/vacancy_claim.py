@@ -127,7 +127,6 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.claim_lease_until.is_not(None))
         .where(VacancyLease.claim_lease_until > now_utc)
-        .where(VacancyLease.claimed_by_account_id != account_id)
         .exists()
     )
 
@@ -204,7 +203,6 @@ async def select_and_claim(session: AsyncSession, account_id: int, now: datetime
                 or_(
                     VacancyLease.claim_lease_until.is_(None),
                     VacancyLease.claim_lease_until <= now_utc,
-                    VacancyLease.claimed_by_account_id == account_id,
                 )
             )
             .where(
