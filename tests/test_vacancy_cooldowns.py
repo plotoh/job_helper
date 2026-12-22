@@ -68,7 +68,7 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
 
     # before 72h - blocked globally
     await session.commit()
-    session.add(AccountDailyState(account_id=1, date=date(2026, 1, 5), applied_count=0, daily_limit=100))
+    session.add(AccountDailyState(account_id=1, date=date(2026, 1, 5), done_count=0, daily_limit=100, pauses=[], status="active"))
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
@@ -113,7 +113,7 @@ async def test_failed_cooldown_24h_and_same_msk_day(session, monkeypatch):
     assert lease.next_attempt_at == _utc(2026, 1, 3, 10, 0, 0)
 
     # same MSK day / before cooldown - blocked
-    session.add(AccountDailyState(account_id=2, date=date(2026, 1, 3), applied_count=0, daily_limit=100))
+    session.add(AccountDailyState(account_id=2, date=date(2026, 1, 3), done_count=0, daily_limit=100, pauses=[], status="active"))
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
@@ -244,7 +244,7 @@ async def test_manual_returned_sets_cooldown_from_decision_and_blocks_same_day(s
     assert lease is not None
     assert lease.next_attempt_at == _utc(2026, 1, 3, 10, 0, 0)
 
-    session.add(AccountDailyState(account_id=1, date=date(2026, 1, 3), applied_count=0, daily_limit=100))
+    session.add(AccountDailyState(account_id=1, date=date(2026, 1, 3), done_count=0, daily_limit=100, pauses=[], status="active"))
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
