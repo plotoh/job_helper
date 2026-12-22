@@ -11,6 +11,7 @@ from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 from app.utils.time_utils import MSK_TZ, utc_now_naive
+from app.vacancy_claim import apply_confirmed_success, apply_failure_cooldown
 
 UNCONFIRMED_ARTIFACT_RETENTION_DAYS = 7
 
@@ -70,7 +71,10 @@ async def apply_manual_sent(
         return ManualReviewResult(False, "account_vacancy record not found", error_id)
 
     # Подтверждённый успех: не возвращаем дневной лимит, но учитываем used_count.
-    await VacancyRepository(session).increment_used_count(err.vacancy_id, commit=False)
+    # ?????????????? ?????: source-of-truth ? vacancy_lease + legacy mirror used_count (issue #11).
+    applied = await apply_confirmed_success(session, hh_id=err.vacancy_id, now=now_utc, commit=False)
+    if not applied:
+        await VacancyRepository(session).increment_used_count(err.vacancy_id, commit=False)
     av.responded = True
     av.response_status = "success"
     av.response_date = now_utc
@@ -107,6 +111,7 @@ async def apply_manual_returned(
     av.response_date = now_utc
     av.manual_confirmed = False
     av.cooldown_until = _cooldown_for_return(now_utc)
+    await apply_failure_cooldown(session, hh_id=err.vacancy_id, now=now_utc, commit=False)
 
     resolved = await err_repo.resolve(error_id, resolution=MANUAL_RETURNED, resolved_at=now_utc, commit=False)
     if resolved is None:

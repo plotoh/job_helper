@@ -6,11 +6,12 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
 
+from sqlalchemy import select as sa_select
 from sqlalchemy import update as sa_update
 
 from app.config import settings
 from app.db import AsyncSessionLocal
-from app.db.models import Account, Vacancy
+from app.db.models import Account, AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import (
     AccountStateRepository,
@@ -48,8 +49,11 @@ from app.utils.settings_utils import (
 )
 from app.utils.time_utils import msk_now, utc_now_naive
 from app.vacancy_claim import (
+    apply_confirmed_success,
+    apply_failure_cooldown,
     claim_lease_minutes,
     claim_specific_vacancy,
+    failure_cooldown_until,
     heartbeat_claim,
     is_attempt_fact_status,
     record_attempt,
@@ -886,12 +890,28 @@ class AccountWorker:
             except Exception:
                 self.log.warning(f"?? ??????? ???????? claim-?????? ??? {v_id}", exc_info=True)
 
+            now_utc = utc_now_naive()
             if effects.increment_used:
-                await vacancy_repo.increment_used_count(v_id, commit=False)
+                # Confirmed success: source of truth in vacancy_lease, used_count is legacy mirror (issue #11).
+                applied = await apply_confirmed_success(s3, hh_id=v_id, now=now_utc, commit=False)
+                if not applied:
+                    await vacancy_repo.increment_used_count(v_id, commit=False)
             if effects.increment_done:
                 new_done = await state_repo.increment_done(
                     self.account_id, today, commit=False
                 )
+
+            if status_value in {ResponseStatus.FAILED.value, ResponseStatus.ALREADY_RESPONDED.value}:
+                await apply_failure_cooldown(s3, hh_id=v_id, now=now_utc, commit=False)
+                av_res = await s3.execute(
+                    sa_select(AccountVacancy).where(
+                        AccountVacancy.account_id == self.account_id,
+                        AccountVacancy.hh_id == v_id,
+                    )
+                )
+                av = av_res.scalar_one_or_none()
+                if av is not None and hasattr(av, "cooldown_until") and not asyncio.iscoroutine(av):
+                    av.cooldown_until = failure_cooldown_until(now_utc)
             if effects.error_type is not None:
                 err_row = await error_repo.add(
                     self.account_id, v_id,
