@@ -67,10 +67,11 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
     assert lease.next_attempt_at == _utc(2026, 1, 5, 10, 0, 0)
 
     # before 72h - blocked globally
-    blocked = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 5, 9, 59, 59))
+    blocked = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 5, 9, 59, 59))
     assert blocked is None
 
     # after 72h - available again (cooldown elapsed)
+    session.expire_all()
     allowed = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 5, 10, 0, 0))
     assert allowed is not None
     assert allowed.hh_id == "v1"
@@ -110,6 +111,7 @@ async def test_failed_cooldown_24h_and_same_msk_day(session, monkeypatch):
     assert blocked is None
 
     # after cooldown - allowed for another account (acc1 already terminal for this vacancy)
+    session.expire_all()
     allowed = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 3, 10, 0, 0))
     assert allowed is not None
     assert allowed.hh_id == "v1"
@@ -233,6 +235,7 @@ async def test_manual_returned_sets_cooldown_from_decision_and_blocks_same_day(s
 
     blocked = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 2, 20, 0, 0))
     assert blocked is None
+    session.expire_all()
     allowed = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 3, 10, 0, 0))
     assert allowed is not None
 
