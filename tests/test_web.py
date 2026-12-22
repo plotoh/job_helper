@@ -67,6 +67,8 @@ def test_healthz(client):
 def test_index_page(client):
     resp = client.get("/")
     assert resp.status_code == 200
+    assert "Неподтверждённых сегодня" in resp.text
+    assert "unconfirmed-today" in resp.text
 
 
 async def test_create_and_list_account_hides_password(client, web_factory):
@@ -109,6 +111,31 @@ async def test_pause_and_resume(client, web_factory):
     resp = client.post("/api/accounts/1/resume")
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "mode": "schedule"}
+
+
+async def test_auth_pause_shown_in_stats_and_account_page(client, web_factory):
+    await _seed_account(web_factory)
+    async with web_factory() as session:
+        session.add(
+            AccountDailyState(
+                account_id=1,
+                date=msk_today(),
+                daily_limit=100,
+                done_count=0,
+                pauses=[],
+                status="paused",
+                pause_until=None,
+                manual_override=False,
+            )
+        )
+        await session.commit()
+
+    stats = client.get("/api/stats").json()
+    assert stats["accounts"][0]["auth_paused"] is True
+
+    page = client.get("/accounts/1")
+    assert page.status_code == 200
+    assert "пауза авторизации" in page.text
 
 
 async def test_pause_without_state_is_404(client, web_factory):

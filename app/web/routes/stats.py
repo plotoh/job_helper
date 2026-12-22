@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import stats as db_stats
 from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
+from app.db.repositories.account_state_repo import is_auth_pause_state
 from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
@@ -65,6 +66,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
                 if state and state.pause_until else None
             ),
             "manual_override": bool(state.manual_override) if state else False,
+            "auth_paused": is_auth_pause_state(state),
             "responses_today": resp_acc.success,
             "unknown_today": resp_acc.unknown,
             "unconfirmed_today": resp_acc.unconfirmed,
