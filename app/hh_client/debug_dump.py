@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -42,36 +43,40 @@ _NAVIGATOR_INFO_SCRIPT = """() => ({
 })"""
 
 
-async def dump_page_debug(page, tag: str, *, screenshot: bool = True) -> Optional[str]:
-    """Сохранить HTML, PNG и видимую data-qa карту страницы в LOGS_DIR/debug.
 
-    Возвращает путь к PNG, если скриншот сохранён, иначе None.
-    """
+
+@dataclass
+class DebugDumpResult:
+    screenshot_path: Optional[str] = None
+    artifacts: list[str] = field(default_factory=list)
+
+
+async def dump_page_debug_result(page, tag: str, *, screenshot: bool = True) -> DebugDumpResult:
+    """????????? HTML, PNG ? ??????? data-qa ????? ???????? ? LOGS_DIR/debug."""
     debug_dir = Path(settings.LOGS_DIR) / "debug"
     debug_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    screenshot_path: Optional[str] = None
-    saved_something = False
+    result = DebugDumpResult()
 
     if screenshot:
         try:
-            # НЕ full_page — быстрее и не висит на анимациях
             await page.screenshot(
                 path=str(debug_dir / f"{ts}_{tag}.png"),
                 full_page=False,
                 timeout=5000,
             )
-            screenshot_path = str(debug_dir / f"{ts}_{tag}.png")
-            saved_something = True
+            result.screenshot_path = str(debug_dir / f"{ts}_{tag}.png")
+            result.artifacts.append(result.screenshot_path)
         except Exception as e:
-            logger.warning(f"Screenshot не сохранился: {e}")
+            logger.warning(f"Screenshot ?? ??????????: {e}")
 
     try:
         html = await asyncio.wait_for(page.content(), timeout=5.0)
+        html_path = str(debug_dir / f"{ts}_{tag}.html")
         (debug_dir / f"{ts}_{tag}.html").write_text(html, encoding="utf-8")
-        saved_something = True
+        result.artifacts.append(html_path)
     except Exception as e:
-        logger.warning(f"Не удалось сохранить debug: {e}")
+        logger.warning(f"?? ??????? ????????? debug: {e}")
 
     try:
         qa_items = await asyncio.wait_for(
@@ -85,21 +90,27 @@ async def dump_page_debug(page, tag: str, *, screenshot: bool = True) -> Optiona
             if isinstance(raw_info, dict):
                 navigator_info = raw_info
         except Exception as e:
-            logger.debug(f"Не удалось снять navigator.*: {e}")
+            logger.debug(f"?? ??????? ???????? navigator.*: {e}")
         payload = {
             "url": getattr(page, "url", None),
             "visible_data_qa": qa_items,
             "navigator": navigator_info,
         }
-        (debug_dir / f"{ts}_{tag}.qa.json").write_text(
+        qa_path = str(debug_dir / f"{ts}_{tag}.qa.json")
+        Path(qa_path).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        saved_something = True
+        result.artifacts.append(qa_path)
     except Exception as e:
-        logger.debug(f"Не удалось сохранить data-qa inventory: {e}")
+        logger.debug(f"?? ??????? ????????? data-qa inventory: {e}")
 
-    if saved_something:
-        logger.info(f"🖼️ Debug сохранён: {ts}_{tag}")
+    if result.artifacts:
+        logger.info(f"??? Debug ????????: {ts}_{tag}")
+    return result
 
-    return screenshot_path
+
+async def dump_page_debug(page, tag: str, *, screenshot: bool = True) -> Optional[str]:
+    """??????? ?????????????: ????????? debug-???? ? ?????????? ???? ? PNG."""
+    result = await dump_page_debug_result(page, tag, screenshot=screenshot)
+    return result.screenshot_path

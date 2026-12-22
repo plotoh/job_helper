@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ручной разбор</title>
+    <style>
+        body { font-family: sans-serif; background: #f0f2f5; padding: 20px; }
+        .card { background: white; border-radius: 8px; padding: 16px; margin: 10px 0; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { padding: 8px; text-align: left; border-bottom: 1px solid #ddd; vertical-align: top; }
+        button { padding: 6px 10px; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px; }
+        .btn-sent { background: #28a745; color: white; }
+        .btn-return { background: #ffc107; }
+        .btn-close { background: #dc3545; color: white; }
+        .muted { color: #666; font-size: 12px; }
+        .artifacts a { display: inline-block; margin-right: 8px; }
+        .actions { white-space: nowrap; }
+    </style>
+</head>
+<body>
+<div style="background: #fff; padding: 10px 20px; border-bottom: 1px solid #ddd; margin-bottom: 20px;">
+    <a href="/" style="margin-right: 20px;">Дашборд</a>
+    <a href="/vacancies" style="margin-right: 20px;">Вакансии</a>
+    <a href="/manual-review" style="font-weight: bold; margin-right: 20px;">Ручной разбор</a>
+    <a href="/worker-logs" style="margin-right: 20px;">Логи</a>
+</div>
+
+<h1>Ручной разбор unconfirmed</h1>
+<div class="card">
+    <p class="muted">Unconfirmed: лимит дня уже списан, вакансия заблокирована для всех аккаунтов до разбора. Артефакты хранятся до разбора + 7 дней.</p>
+    <p><strong>Открытых записей:</strong> {{ items|length }}</p>
+</div>
+
+<div class="card">
+    {% if not items %}
+    <p>Очередь пуста.</p>
+    {% else %}
+    <table>
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>Аккаунт / Вакансия</th>
+                <th>Ошибка</th>
+                <th>Артефакты</th>
+                <th>Действия</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for item in items %}
+            <tr id="row-{{ item.id }}">
+                <td>#{{ item.id }}<br><span class="muted">{{ item.created_at }}</span></td>
+                <td>
+                    <div><strong>Аккаунт:</strong> {{ item.account_id }}</div>
+                    <div><strong>Вакансия:</strong> {{ item.vacancy_id }} — {{ item.title }}</div>
+                    <div><a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">Открыть вакансию</a></div>
+                </td>
+                <td>{{ item.error_text }}</td>
+                <td class="artifacts">
+                    {% for a in item.artifacts_json %}
+                        <a href="/api/manual-review/{{ item.id }}/artifact?path={{ a | urlencode }}" target="_blank" rel="noopener noreferrer">{{ a.split('\\')[-1].split('/')[-1] }}</a>
+                    {% else %}
+                        <span class="muted">нет</span>
+                    {% endfor %}
+                </td>
+                <td class="actions">
+                    <button class="btn-sent" onclick="act({{ item.id }}, 'sent')">Отправлено</button>
+                    <button class="btn-return" onclick="act({{ item.id }}, 'return')">Не отправлено — вернуть в очередь</button>
+                    <button class="btn-close" onclick="act({{ item.id }}, 'close')">Закрыть / не актуально</button>
+                    <div id="msg-{{ item.id }}" class="muted"></div>
+                </td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% endif %}
+</div>
+
+<script>
+async function act(id, action) {
+    const map = {sent: 'sent', return: 'return', close: 'close'};
+    const labels = {
+        sent: 'Подтвердить как «Отправлено»? (used_count++, 72ч кулдаун, лимит дня не возвращается)',
+        return: 'Вернуть в очередь? (24ч + тот же день МСК запрет, used_count без изменений)',
+        close: 'Закрыть как неактуальную? (вакансия будет деактивирована)'
+    };
+    if (!confirm(labels[action])) return;
+    const msg = document.getElementById('msg-' + id);
+    msg.textContent = '...';
+    try {
+        const resp = await fetch(`/api/manual-review/${id}/${map[action]}`, {method: 'POST'});
+        const data = await resp.json();
+        if (!resp.ok) {
+            msg.textContent = 'Ошибка: ' + (data.detail || JSON.stringify(data));
+            return;
+        }
+        const row = document.getElementById('row-' + id);
+        if (row) row.remove();
+        msg.textContent = 'OK';
+    } catch (e) {
+        msg.textContent = 'Ошибка: ' + e;
+    }
+}
+</script>
+</body>
+</html>

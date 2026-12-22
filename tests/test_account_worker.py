@@ -838,13 +838,15 @@ async def test_auth_required_pauses_account_immediately(worker, mocker, fake_ses
 
 
 async def test_unconfirmed_records_error_and_spends_quota(worker, mocker, fake_session):
-    """unconfirmed: терминальный статус, лимит списан, ошибка unconfirmed записана."""
+    """unconfirmed: ????????? ??????? ?????, ?? ??????????? used_count, ????? unconfirmed ??????."""
     vacancy = mocker.Mock(
         hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
     )
     vac_repo = mocker.AsyncMock()
     vac_repo.get_random_unresponded.return_value = vacancy
     err_repo = mocker.AsyncMock()
+    err_repo.add.return_value = mocker.Mock(id=77)
+    err_repo.attach_artifacts = mocker.AsyncMock()
     state_repo = mocker.AsyncMock()
     state_repo.increment_done.return_value = 5
     mocker.patch(
@@ -858,7 +860,10 @@ async def test_unconfirmed_records_error_and_spends_quota(worker, mocker, fake_s
     )
     log = mocker.patch.object(worker, "_log_response", AsyncMock())
     worker.response_service.respond_to_vacancy = AsyncMock(
-        return_value=ResponseResult(status=ResponseStatus.UNCONFIRMED)
+        return_value=ResponseResult(
+            status=ResponseStatus.UNCONFIRMED,
+            artifacts=["logs/debug/a.png", "logs/debug/a.html", "logs/debug/a.qa.json"],
+        )
     )
 
     await worker._do_response(10, date.today())
@@ -867,6 +872,7 @@ async def test_unconfirmed_records_error_and_spends_quota(worker, mocker, fake_s
     vac_repo.increment_used_count.assert_not_called()
     err_repo.add.assert_awaited_once()
     assert err_repo.add.await_args.kwargs["error_type"] == "unconfirmed"
+    err_repo.attach_artifacts.assert_awaited_once_with(77, ["logs/debug/a.png", "logs/debug/a.html", "logs/debug/a.qa.json"], commit=False)
     assert vac_repo.mark_responded.await_args.kwargs["status"] == "unconfirmed"
     assert log.await_args.args[3] == "unconfirmed"
 

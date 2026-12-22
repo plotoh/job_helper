@@ -118,6 +118,7 @@ def prune_logs(
     max_age_days: int = MAX_AGE_DAYS,
     max_total_bytes: int = MAX_TOTAL_BYTES,
     category_max_age_days: dict[str, int] | None = None,
+    protected_paths: set[str] | None = None,
 ) -> dict[str, int]:
     root = Path(logs_dir)
     result = {"removed": 0, "freed": 0, "archived": 0}
@@ -125,6 +126,25 @@ def prune_logs(
         return result
 
     ttl_by_category = category_max_age_days or {}
+
+    protected = {str(Path(x)) for x in (protected_paths or set())}
+    protected_resolved = set()
+    for x in (protected_paths or set()):
+        try:
+            protected_resolved.add(str(Path(x).resolve()))
+        except Exception:
+            pass
+
+    def _is_protected(path: Path) -> bool:
+        if not protected_paths:
+            return False
+        s_path = str(path)
+        if s_path in protected:
+            return True
+        try:
+            return str(path.resolve()) in protected_resolved
+        except Exception:
+            return False
 
     def _cutoff(path: Path) -> float:
         ttl = ttl_by_category.get(_category(path, root), max_age_days)
@@ -137,6 +157,8 @@ def prune_logs(
         )["moved"]
 
     for path, st in _snapshot(root):
+        if _is_protected(path):
+            continue
         # responses/ не удаляем никогда: либо архивируем, либо оставляем как есть.
         if path.parent.name == "responses":
             continue
@@ -149,7 +171,7 @@ def prune_logs(
     # добираем по размеру: сначала debug, затем остальное
     remaining = [
         item for item in _snapshot(root)
-        if item[0].parent.name != "responses"
+        if item[0].parent.name != "responses" and not _is_protected(item[0])
     ]
     total = sum(st.st_size for _, st in remaining)
     for path, st in sorted(remaining, key=_trim_priority):

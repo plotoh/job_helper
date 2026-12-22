@@ -106,6 +106,8 @@ class AccountVacancy(Base):
     response_status = Column(String, nullable=True)
     response_date = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=utcnow())
+    manual_confirmed = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    cooldown_until = Column(DateTime, nullable=True)
 
     __table_args__ = (
         Index('ix_account_vacancy_account_date', 'account_id', 'response_date'),
@@ -124,10 +126,15 @@ class ResponseError(Base):
     error_type = Column(String, nullable=True)  # канонический ResponseErrorType (app/hh_client/error_types.py)
     created_at = Column(DateTime, server_default=utcnow())
     reported = Column(Boolean, default=False)  # отправлено ли пользователю
-    reported_at = Column(DateTime, nullable=True)  # когда отправлено
+    reported_at = Column(DateTime, nullable=True)  # когда отрепортили
+    artifacts_json = Column(JSON, nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    resolution = Column(String(32), nullable=True)
+    resolution_note = Column(Text, nullable=True)
 
     __table_args__ = (
         Index('ix_response_errors_account_created', 'account_id', 'created_at'),
+        Index('ix_response_errors_unconfirmed_queue', 'error_type', 'resolved_at', 'created_at'),
     )
 
 

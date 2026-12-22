@@ -198,8 +198,7 @@ class VacancyRepository(IVacancyRepository):
             .exists()
         )
 
-        # unconfirmed блокирует вакансию глобально для всех аккаунтов
-        # до ручного разбора (см. GLOSSARY «Неподтверждённый отклик»).
+                # unconfirmed ????????? ???????? ??? ???? ????????? ?? ??????? ???????.
         unconfirmed_anywhere = (
             sa_select(AccountVacancy.hh_id)
             .where(AccountVacancy.hh_id == Vacancy.hh_id)
@@ -210,6 +209,17 @@ class VacancyRepository(IVacancyRepository):
             .exists()
         )
 
+        # ??????? ????? ??????? ??????? (72? ????? "??????????",
+        # 24? + ?????? ???? ?? ???????????? ??? ??? ?? ??????? ???????).
+        cooldown_active = (
+            sa_select(AccountVacancy.hh_id)
+            .where(AccountVacancy.account_id == account_id)
+            .where(AccountVacancy.hh_id == Vacancy.hh_id)
+            .where(AccountVacancy.cooldown_until.is_not(None))
+            .where(AccountVacancy.cooldown_until > utc_now_naive())
+            .exists()
+        )
+
         stmt = (
             sa_select(Vacancy)
             .where(Vacancy.is_actual == True)  # noqa: E712
@@ -217,6 +227,7 @@ class VacancyRepository(IVacancyRepository):
             .where(Vacancy.level.in_(levels))
             .where(not_(already_responded))
             .where(not_(unconfirmed_anywhere))
+            .where(not_(cooldown_active))
         )
 
         if skip_test_required_by_others:
