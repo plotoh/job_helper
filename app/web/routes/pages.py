@@ -10,7 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.db.models import AccountVacancy, ResponseError
 from app.db.repositories.account_repo import AccountRepository
-from app.db.repositories.account_state_repo import AccountStateRepository
+from app.db.repositories.account_state_repo import (
+    AccountStateRepository,
+    is_auth_pause_state,
+)
 from app.web.deps import get_session
 from app.web.templates import render
 
@@ -132,5 +135,11 @@ async def account_detail(
     return render(
         request,
         "account.html",
-        {"account": account, "state": state, "responses": responses, "errors": errors},
+        {
+            "account": account,
+            "state": state,
+            "auth_paused": is_auth_pause_state(state),
+            "responses": responses,
+            "errors": errors,
+        },
     )

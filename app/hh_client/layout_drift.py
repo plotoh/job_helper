@@ -2,7 +2,9 @@
 """Класс сбоя «дрейф вёрстки» и проверка необязательных полей детальной."""
 from typing import Iterable, List
 
-LAYOUT_DRIFT_ERROR_TYPE = "layout_drift"
+from app.hh_client.error_types import ResponseErrorType
+
+LAYOUT_DRIFT_ERROR_TYPE = ResponseErrorType.LAYOUT_DRIFT.value
 
 # Необязательные поля детальной страницы: их отсутствие не ломает парсинг,
 # но учитывается отдельным счётчиком и warning-логом по каждому полю.

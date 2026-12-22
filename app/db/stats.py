@@ -5,9 +5,9 @@
 (например, фильтр outcome_unknown). Теперь единый источник.
 """
 from datetime import date, datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -18,17 +18,23 @@ from app.db.models import (
     ResponseError,
     Vacancy,
 )
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
-from app.hh_client.response_status import SUCCESS_STATUSES
+from app.hh_client.response_status import SUCCESS_STATUSES, ResponseStatus
+
+_UNKNOWN_STATUS = ResponseStatus.OUTCOME_UNKNOWN.value
+_UNCONFIRMED_STATUS = ResponseStatus.UNCONFIRMED.value
 
 # outcome_unknown — не ошибка, а отдельная категория (у неё свой счётчик).
+# unconfirmed — тоже не ошибка для алерта доли ошибок (отдельная метрика/счётчик).
 # NULL-типы тоже ошибки, поэтому нужен is_(None), а не просто !=.
 NOT_UNKNOWN_ERROR = or_(
     ResponseError.error_type.is_(None),
-    ResponseError.error_type != "outcome_unknown",
+    and_(
+        ResponseError.error_type != ResponseErrorType.OUTCOME_UNKNOWN.value,
+        ResponseError.error_type != ResponseErrorType.UNCONFIRMED.value,
+    ),
 )
-
-_UNKNOWN_STATUS = "outcome_unknown"
 
 
 def unknown_rate(success_count: int, unknown_count: int) -> float:
@@ -80,7 +86,7 @@ async def responses_today(
 async def errors_since(
     session: AsyncSession, since: datetime, *, error_type: Optional[str] = None
 ) -> int:
-    """Ошибки с since; без error_type — все, кроме outcome_unknown."""
+    """Ошибки с since; без error_type — все, кроме outcome_unknown/unconfirmed."""
     conditions = [ResponseError.created_at >= since]
     if error_type is None:
         conditions.append(NOT_UNKNOWN_ERROR)
@@ -143,7 +149,7 @@ async def accounts_daily_breakdown(
     """Разбивка по аккаунтам за день тремя запросами (без N+1 на аккаунт).
 
     Возвращает (стейты на сегодня по account_id, счётчики откликов по
-    (account_id, статус), счётчики ошибок по account_id без outcome_unknown).
+    (account_id, статус), счётчики ошибок по account_id без outcome_unknown/unconfirmed).
     """
     states = {
         int(state.account_id): state
@@ -156,7 +162,11 @@ async def accounts_daily_breakdown(
         .all()
     }
 
-    counted_statuses = set(SUCCESS_STATUSES) | {_UNKNOWN_STATUS, "test_required"}
+    counted_statuses = set(SUCCESS_STATUSES) | {
+        _UNKNOWN_STATUS,
+        _UNCONFIRMED_STATUS,
+        ResponseStatus.TEST_REQUIRED.value,
+    }
     response_counts: Dict[Tuple[int, str], int] = {}
     for account_id, status, count in (
         await session.execute(
@@ -190,15 +200,44 @@ async def accounts_daily_breakdown(
     return states, response_counts, error_counts
 
 
+class AccountResponses(NamedTuple):
+    """Счётчики откликов аккаунта за день из accounts_daily_breakdown."""
+
+    success: int
+    unknown: int
+    unconfirmed: int
+    tests: int
+
+
 def responses_for_account(
     response_counts: Dict[Tuple[int, str], int], account_id: int
-) -> Tuple[int, int, int]:
-    """(success, unknown, test_required) для аккаунта из разбивки."""
+) -> AccountResponses:
+    """Счётчики (success, unknown, unconfirmed, test_required) для аккаунта."""
     success = sum(
         count
         for (acc, status), count in response_counts.items()
         if acc == account_id and status in SUCCESS_STATUSES
     )
     unknown = response_counts.get((account_id, _UNKNOWN_STATUS), 0)
-    tests = response_counts.get((account_id, "test_required"), 0)
-    return success, unknown, tests
+    unconfirmed = response_counts.get((account_id, _UNCONFIRMED_STATUS), 0)
+    tests = response_counts.get((account_id, ResponseStatus.TEST_REQUIRED.value), 0)
+    return AccountResponses(
+        success=success,
+        unknown=unknown,
+        unconfirmed=unconfirmed,
+        tests=tests,
+    )
+
+
+async def unconfirmed_count_since(
+    session: AsyncSession, since: datetime
+) -> int:
+    """Глобальный счётчик unconfirmed откликов с since (ResponseError).
+
+    Отдельная метрика, не входит в алерт доли ошибок. Не путать с per-account
+    unconfirmed_today: он считается по AccountVacancy.response_status в
+    accounts_daily_breakdown/responses_for_account.
+    """
+    return await errors_since(
+        session, since, error_type=ResponseErrorType.UNCONFIRMED.value
+    )

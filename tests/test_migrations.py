@@ -60,6 +60,28 @@ def test_0006_adds_nullable_parsing_log_drift_columns(monkeypatch):
     assert dropped == ["selector", "error_type"]
 
 
+def test_0007_migrates_auth_to_auth_required(monkeypatch):
+    migration_path = Path("migrations/versions/0007_auth_required.py")
+    spec = importlib.util.spec_from_file_location("migration_0007", migration_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    fake_op = MagicMock()
+    monkeypatch.setattr(module, "op", fake_op)
+
+    module.upgrade()
+
+    # Проверяем, что выполнился UPDATE запрос
+    executed = [str(call) for call in fake_op.execute.call_args_list]
+    assert any("UPDATE response_errors SET error_type='auth_required'" in e for e in executed)
+
+    fake_op.reset_mock()
+    module.downgrade()
+
+    executed = [str(call) for call in fake_op.execute.call_args_list]
+    assert any("UPDATE response_errors SET error_type='auth'" in e for e in executed)
+
+
 def test_baseline_covers_all_tables():
     source = BASELINE.read_text(encoding="utf-8")
     for table in Base.metadata.tables:

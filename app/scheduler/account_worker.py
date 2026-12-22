@@ -12,20 +12,26 @@ from app.config import settings
 from app.db import AsyncSessionLocal
 from app.db.models import Account, Vacancy
 from app.db.repositories.account_repo import AccountRepository
-from app.db.repositories.account_state_repo import AccountStateRepository
+from app.db.repositories.account_state_repo import (
+    AccountStateRepository,
+    is_auth_pause_state,
+)
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 from app.hh_client.cookie_loader import (
     cookie_file_digest,
     load_cookies_full,
 )
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.hh_response import HHResponseService
 from app.hh_client.message_generator import generate_message
+from app.hh_client.response_states import is_logged_in
 from app.hh_client.response_status import (
     PENDING_STATUS,
     SUCCESS_STATUSES,
     ResponseStatus,
 )
+from app.hh_client.response_timing import AUTH_WAIT_SECONDS
 from app.scheduler.daily_planner import ensure_daily_state
 from app.scheduler.day_policy import DayActionKind, decide_day_action
 from app.scheduler.day_policy import check_pause as _policy_check_pause
@@ -257,8 +263,27 @@ class AccountWorker:
             state_pauses = list(state.pauses) if state.pauses else []
             state_manual_override = bool(state.manual_override)
             state_pause_until = state.pause_until
+            auth_pause_state = is_auth_pause_state(state)
 
         now = msk_now()
+
+        # ============================================================
+        # Пауза авторизации (status='paused' без срока и без manual_override):
+        # не выбираем вакансии и не отправляем отклики, пока cookies не
+        # обновятся (или статус не сменят на active вручную).
+        # ============================================================
+        if auth_pause_state:
+            if not self.auth_paused:
+                self.auth_paused = True
+                self._auth_pause_cookie_digest = cookie_file_digest(
+                    self.cookie_file
+                )
+                self.log.warning(
+                    "🛑 Аккаунт на паузе без срока — отклики приостановлены "
+                    "до обновления cookies или ручного возобновления"
+                )
+            await self._handle_auth_pause()
+            return
 
         # ============================================================
         # Проверка дневного лимита (вне сессии)
@@ -393,6 +418,7 @@ class AccountWorker:
             "auth_required": "🔐",
             "vacancy_archived": "📦",
             "outcome_unknown": "❔",
+            "unconfirmed": "❓",
             "pending": "🔁",
         }.get(status, "❓")
 
@@ -439,7 +465,9 @@ class AccountWorker:
         # auth_unknown — не сбой среды, а неопределённая авторизация: хватит
         # одного повтора, чтобы не жечь вакансию вслепую (см. _do_response).
         max_attempts = (
-            2 if error_type == "auth_unknown" else settings.MAX_RESPONSE_ATTEMPTS
+            2
+            if error_type == ResponseErrorType.AUTH_UNKNOWN.value
+            else settings.MAX_RESPONSE_ATTEMPTS
         )
         exhausted = False
         async with AsyncSessionLocal() as s2:
@@ -452,7 +480,7 @@ class AccountWorker:
                 error_type=error_type, commit=False,
             )
             exhausted = attempts + 1 >= max_attempts
-            if error_type == "auth_unknown":
+            if error_type == ResponseErrorType.AUTH_UNKNOWN.value:
                 # Оставляем pending: после TTL вакансию можно будет взять
                 # снова, когда аккаунт вернётся после проверки cookies.
                 retry_status = PENDING_STATUS
@@ -479,19 +507,46 @@ class AccountWorker:
 
         Задача воркера при этом остаётся живой: замена файла cookies в volume
         или ручное «Обычный режим» в UI автоматически возобновляют аккаунт.
+        Ручной режим (manual_override) сбрасывается: иначе после рестарта
+        аккаунт не попадёт в ветку паузы авторизации.
         """
         today = msk_now().date()
         async with AsyncSessionLocal() as s:
             await AccountStateRepository(s).update_status(
-                self.account_id, today, 'paused', pause_until=None
+                self.account_id, today, 'paused',
+                pause_until=None, manual_override=False,
             )
         self.auth_paused = True
         self._auth_pause_cookie_digest = cookie_file_digest(self.cookie_file)
         self.log.critical(
-            "🛑 Авторизация не определяется 3 раза подряд — отклики аккаунта "
-            "остановлены. Обновите %s (подхватится автоматически) "
+            "🛑 Пауза авторизации: отклики аккаунта остановлены. "
+            "Обновите %s (подхватится автоматически) "
             "или нажмите «Обычный режим» в UI.", self.cookie_file
         )
+
+    async def _verify_auth_logged_in(self) -> bool | None:
+        """Проверить фактическую авторизацию на новой странице hh.ru.
+
+        True — залогинен, False — явный гость, None — не определено/ошибка.
+        """
+        page = None
+        try:
+            page = await asyncio.wait_for(self.context.new_page(), timeout=15)
+            await page.goto(
+                "https://hh.ru/", wait_until="domcontentloaded", timeout=60000
+            )
+            result = await is_logged_in(page, timeout=AUTH_WAIT_SECONDS)
+            self.log.info(f"🔐 Проверка авторизации: {result!r}")
+            return result
+        except Exception as e:
+            self.log.error(f"Не удалось проверить авторизацию: {e}")
+            return None
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
 
     async def _handle_auth_pause(self) -> None:
         """Ждём обновления cookies или ручного возобновления из UI."""
@@ -513,14 +568,32 @@ class AccountWorker:
                     watch_pause=False,
                 )
                 return
-            async with AsyncSessionLocal() as s:
-                await AccountStateRepository(s).update_status(
-                    self.account_id, msk_now().date(), 'active', pause_until=None
+            # Фиксируем digest сразу после применения: при неудачной проверке
+            # те же cookies не перезагружаем бесконечно.
+            self._auth_pause_cookie_digest = digest
+            verified = await self._verify_auth_logged_in()
+            if verified is True:
+                async with AsyncSessionLocal() as s:
+                    await AccountStateRepository(s).update_status(
+                        self.account_id, msk_now().date(), 'active',
+                        pause_until=None,
+                    )
+                self.auth_paused = False
+                self._auth_pause_cookie_digest = None
+                self.auth_failures = 0
+                self.log.info(
+                    "♻️ Cookies обновлены, авторизация подтверждена — "
+                    "аккаунт автоматически возобновлён"
                 )
-            self.auth_paused = False
-            self._auth_pause_cookie_digest = None
-            self.auth_failures = 0
-            self.log.info("♻️ Cookies обновлены — аккаунт автоматически возобновлён")
+                return
+            self.log.warning(
+                f"⏸️ Cookies обновлены, но авторизация не подтверждена "
+                f"({verified!r}) — аккаунт остаётся на паузе"
+            )
+            await self._interruptible_sleep(
+                max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
+                watch_pause=False,
+            )
             return
 
         today = msk_now().date()
@@ -528,12 +601,79 @@ class AccountWorker:
             state = await AccountStateRepository(s).get_for_today(
                 self.account_id, today
             )
-        if state is not None and state.status != 'paused':
-            self.auth_paused = False
-            self._auth_pause_cookie_digest = None
-            self.auth_failures = 0
-            self.log.info("▶️ Аккаунт возобновлён вручную")
+
+        if state is not None and state.status == 'active':
+            # Ручное возобновление из UI подтверждаем фактической проверкой.
+            verified = await self._verify_auth_logged_in()
+            if verified is True:
+                async with AsyncSessionLocal() as s:
+                    await AccountStateRepository(s).update_status(
+                        self.account_id, today, 'active', pause_until=None,
+                    )
+                self.auth_paused = False
+                self._auth_pause_cookie_digest = None
+                self.auth_failures = 0
+                self.log.info(
+                    "▶️ Ручное возобновление подтверждено проверкой авторизации"
+                )
+                return
+            async with AsyncSessionLocal() as s:
+                await AccountStateRepository(s).update_status(
+                    self.account_id, today, 'paused',
+                    pause_until=None, manual_override=False,
+                )
+            self.log.warning(
+                f"⏸️ Ручное возобновление не подтверждено авторизацией "
+                f"({verified!r}) — аккаунт возвращён на паузу"
+            )
+            await self._interruptible_sleep(
+                max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
+                watch_pause=False,
+            )
             return
+
+        async with AsyncSessionLocal() as s:
+            repo = AccountStateRepository(s)
+            if state is None:
+                # Новый день без state — не повод возобновлять аккаунт.
+                await ensure_daily_state(
+                    repo, self.account_id, today, self.cfg, status='paused'
+                )
+                self.log.info(
+                    "⏸️ Пауза авторизации сохранена: новый state создан в paused"
+                )
+            elif state.status == 'pending':
+                # Планировщик создаёт pending на новый день — это не ручное
+                # возобновление, переводим в паузу авторизации.
+                await repo.update_status(
+                    self.account_id, today, 'paused',
+                    pause_until=None, manual_override=False,
+                )
+                self.log.info(
+                    "⏸️ Пауза авторизации сохранена: pending переведён в paused"
+                )
+            elif state.status == 'paused':
+                if state.pause_until is not None or state.manual_override:
+                    # Временная пауза (/pause) или ручной режим не снимают
+                    # паузу авторизации — приводим к канонической паузе авторизации.
+                    await repo.update_status(
+                        self.account_id, today, 'paused',
+                        pause_until=None, manual_override=False,
+                    )
+                    self.log.info(
+                        "⏸️ Пауза авторизации сохранена: состояние приведено "
+                        "к paused без срока и manual_override"
+                    )
+            else:
+                # Прочие статусы (например, completed) не возобновляют аккаунт.
+                await repo.update_status(
+                    self.account_id, today, 'paused',
+                    pause_until=None, manual_override=False,
+                )
+                self.log.warning(
+                    f"⏸️ Пауза авторизации сохранена: статус {state.status!r} "
+                    "приведён к paused"
+                )
 
         await self._interruptible_sleep(
             max(1, int(settings.COOKIE_RELOAD_INTERVAL_SECONDS)),
@@ -604,12 +744,13 @@ class AccountWorker:
         except Exception as e:
             self.log.exception("exception during response")
             await self._handle_transient_failure(
-                v_id, v_title, v_url, error_type='exception', details=str(e)
+                v_id, v_title, v_url,
+                error_type=ResponseErrorType.EXCEPTION.value, details=str(e)
             )
             return
 
         if result.transient:
-            error_type = result.error_type or 'exception'
+            error_type = result.error_type or ResponseErrorType.EXCEPTION.value
             self.log.warning(
                 f"🔁 transient failure на {v_id}: {result.details}"
             )
@@ -618,7 +759,7 @@ class AccountWorker:
                 error_type=error_type,
                 details=result.details,
             )
-            if error_type == 'auth_unknown':
+            if error_type == ResponseErrorType.AUTH_UNKNOWN.value:
                 self.auth_failures += 1
                 if exhausted or self.auth_failures >= 3:
                     # Вакансия осталась pending (не failed) — не теряем её.
@@ -707,10 +848,18 @@ class AccountWorker:
             await self._log_response(v_id, v_title, v_url, status_value,
                                      'требуется авторизация hh.ru')
             self.auth_failures += 1
-            if self.auth_failures >= 3:
-                # Пауза не поможет: cookies не станут валидными сами.
-                # Останавливаем аккаунт до ручного обновления cookies.
-                await self._stop_for_auth_review()
+            # auth_required сразу переводит аккаунт в паузу авторизации:
+            # cookies не станут валидными сами, нужна ручная проверка.
+            await self._stop_for_auth_review()
+            return
+
+        if status_value == ResponseStatus.UNCONFIRMED.value:
+            self.log.warning(
+                f"❓ вакансия {v_id}: отклик не подтверждён — "
+                "вакансия заблокирована для всех до ручного разбора"
+            )
+            await self._log_response(v_id, v_title, v_url, status_value,
+                                     'отклик не подтверждён, требуется ручной разбор')
             return
 
         if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:

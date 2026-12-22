@@ -121,7 +121,7 @@ class ResponseError(Base):
     account_id = Column(BigInteger, ForeignKey('accounts.id'), nullable=False)
     vacancy_id = Column(String, ForeignKey('vacancies.hh_id'), nullable=False)
     error_text = Column(String, nullable=False)
-    error_type = Column(String, nullable=True)  # можно хранить тип: 'network', 'auth', 'response_failed' и т.п.
+    error_type = Column(String, nullable=True)  # канонический ResponseErrorType (app/hh_client/error_types.py)
     created_at = Column(DateTime, server_default=utcnow())
     reported = Column(Boolean, default=False)  # отправлено ли пользователю
     reported_at = Column(DateTime, nullable=True)  # когда отправлено

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.hh_client import debug_dump, response_states
 from app.hh_client.hh_response import (
     ERROR_CODE_SELECTOR,
     GUEST_FORM_FALLBACK_MARKERS,
@@ -280,6 +281,220 @@ async def test_wait_for_submit_outcome_detects_success(mocker):
     mocker.patch.object(service, "_has_success_marker", AsyncMock(return_value=True))
 
     assert await service._wait_for_submit_outcome(page) == ResponseStatus.SUCCESS
+
+
+def _patch_empty_verify_checks(service, mocker):
+    patch = mocker.patch.object
+    patch(service, "_handle_dialogs", AsyncMock())
+    patch(service, "_is_test_modal", AsyncMock(return_value=False))
+    patch(service, "_is_login_required", AsyncMock(return_value=False))
+    patch(service, "_is_vacancy_archived", AsyncMock(return_value=False))
+    patch(service, "_find_attach_button", AsyncMock(return_value=None))
+    patch(service, "_has_success_marker", AsyncMock(return_value=False))
+    patch(service, "_is_already_responded", AsyncMock(return_value=False))
+    patch(service, "_get_error_code", AsyncMock(return_value=None))
+    patch(service, "_has_error_notification", AsyncMock(return_value=False))
+
+
+async def test_verify_post_click_outcome_reload_error_is_unconfirmed(mocker):
+    """Ошибка reload при верификации → UNCONFIRMED, не успех."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    page.reload = AsyncMock(side_effect=RuntimeError("net::ERR_FAILED"))
+
+    result = await service._verify_post_click_outcome(page)
+
+    assert result == ResponseStatus.UNCONFIRMED
+
+
+async def test_verify_post_click_outcome_timeout_is_unconfirmed(
+    mocker, monkeypatch
+):
+    """Нет определённого состояния по таймауту → UNCONFIRMED."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    page.reload = AsyncMock()
+    _patch_empty_verify_checks(service, mocker)
+    monkeypatch.setattr(response_states, "VERIFY_OUTCOME_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(response_states, "POLL_INTERVAL_SECONDS", 0.01)
+
+    result = await service._verify_post_click_outcome(page)
+
+    assert result == ResponseStatus.UNCONFIRMED
+
+
+async def test_verify_post_click_outcome_polls_until_marker_appears(
+    mocker, monkeypatch
+):
+    """Маркер успеха появился после domcontentloaded → poll дожидается его."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    page.reload = AsyncMock()
+    _patch_empty_verify_checks(service, mocker)
+    calls = {"n": 0}
+
+    def _marker(*_args):
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    mocker.patch.object(
+        service, "_has_success_marker", AsyncMock(side_effect=_marker)
+    )
+    monkeypatch.setattr(response_states, "VERIFY_OUTCOME_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(response_states, "POLL_INTERVAL_SECONDS", 0.01)
+
+    result = await service._verify_post_click_outcome(page)
+
+    assert result == ResponseStatus.SUCCESS
+    assert calls["n"] >= 2
+
+
+async def test_verify_and_dump_saves_screenshot_on_unconfirmed(mocker):
+    """UNCONFIRMED → дамп и путь скриншота в _last_debug_screenshot."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=ResponseStatus.UNCONFIRMED),
+    )
+    dump = mocker.patch.object(
+        debug_dump,
+        "dump_page_debug",
+        AsyncMock(return_value="logs/debug/shot.png"),
+    )
+
+    result = await service._verify_and_dump(page, "unconfirmed_after_click")
+
+    assert result == ResponseStatus.UNCONFIRMED
+    dump.assert_awaited_once_with(page, "unconfirmed_after_click", screenshot=True)
+    assert service._last_debug_screenshot == "logs/debug/shot.png"
+
+
+async def test_verify_and_dump_does_not_dump_confirmed_outcome(mocker):
+    """Подтверждённый исход не требует debug-дампа."""
+    service = HHResponseService()
+    service._last_debug_screenshot = None
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=ResponseStatus.SUCCESS),
+    )
+    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+
+    result = await service._verify_and_dump(page, "success_not_verified")
+
+    assert result == ResponseStatus.SUCCESS
+    dump.assert_not_awaited()
+    assert service._last_debug_screenshot is None
+
+
+async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
+    """Подтверждённый до reload успех не понижается до ALREADY_RESPONDED."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=ResponseStatus.ALREADY_RESPONDED),
+    )
+    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+
+    confirmed = await service._verify_and_dump(
+        page, "success_not_verified", confirmed_success=True
+    )
+    unconfirmed = await service._verify_and_dump(
+        page, "success_not_verified", confirmed_success=False
+    )
+
+    assert confirmed == ResponseStatus.SUCCESS
+    assert unconfirmed == ResponseStatus.ALREADY_RESPONDED
+    dump.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "attach_status,verified_status,expected,expects_verify",
+    [
+        (
+            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.WO_SOPROVOD,
+            False,
+        ),
+        (
+            ResponseStatus.FAILED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.FAILED,
+            False,
+        ),
+        (
+            ResponseStatus.TEST_REQUIRED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.TEST_REQUIRED,
+            False,
+        ),
+        (
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            ResponseStatus.SUCCESS,
+            ResponseStatus.ALREADY_RESPONDED,
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            ResponseStatus.OUTCOME_UNKNOWN,
+            ResponseStatus.ALREADY_RESPONDED,
+            ResponseStatus.ALREADY_RESPONDED,
+            True,
+        ),
+        (
+            ResponseStatus.OUTCOME_UNKNOWN,
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+    ],
+)
+async def test_attach_and_verify_reload_policy(
+    mocker,
+    attach_status,
+    verified_status,
+    expected,
+    expects_verify,
+):
+    """WO_SOPROVOD/провал без reload; SUCCESS/OUTCOME_UNKNOWN — через reload."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service, "_attach_cover_letter", AsyncMock(return_value=attach_status)
+    )
+    verify = mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=verified_status),
+    )
+    dump = mocker.patch.object(
+        debug_dump,
+        "dump_page_debug",
+        AsyncMock(return_value="logs/debug/attach.png"),
+    )
+
+    result = await service._attach_and_verify(page, "Письмо")
+
+    assert result == expected
+    assert verify.await_count == (1 if expects_verify else 0)
+    if verified_status == ResponseStatus.UNCONFIRMED and expects_verify:
+        dump.assert_awaited_once_with(
+            page, "unconfirmed_after_attach", screenshot=True
+        )
+        assert service._last_debug_screenshot == "logs/debug/attach.png"
+    else:
+        dump.assert_not_awaited()
 
 
 def test_status_from_error_code():

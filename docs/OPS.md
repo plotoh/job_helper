@@ -30,6 +30,7 @@ LOG_MAX_TOTAL_BYTES=1073741824
 
 ## Статус outcome_unknown
 
+- Легаси-статус: старые записи остаются терминальными и не мигрируются.
 - Терминален **для конкретного аккаунта**: повторно этому аккаунту вакансия
   не предлагается (`response_status` входит в терминальные статусы).
 - Увеличивает `done_count` (дневная квота потрачена — действие, скорее всего,
@@ -37,7 +38,56 @@ LOG_MAX_TOTAL_BYTES=1073741824
   другим аккаунтам.
 - В статистике и метриках считается отдельно (`unknown_today`,
   `hhparser_responses_today{outcome="unknown"}`) и **не входит в «ошибки»**.
-- Разбор: `logs/responses/responses_<дата>.txt` + ручная проверка отклика на hh.ru.
+- Отдельного ручного разбора не требует; при желании можно сверить отклик по
+  `logs/responses/responses_<дата>.txt` на hh.ru.
+
+## Статус unconfirmed
+
+- Неподтверждённый отклик: после клика hh.ru не показал ни явного успеха, ни
+  явной ошибки.
+- Терминален для аккаунта **и глобально блокирует вакансию для всех аккаунтов
+  до ручного разбора** (запись `response_status='unconfirmed'` исключает
+  вакансию из выбора).
+- Увеличивает `done_count` (дневной лимит списан консервативно), но **не
+  увеличивает `used_count`**.
+- Записывается в `response_errors` с `error_type='unconfirmed'` и отдельным
+  debug-дампом.
+- Не входит в алерт доли ошибок и в `hhparser_response_errors_last_hour`;
+  считается отдельными метриками `unconfirmed_today` (API/ops_report) и
+  `hhparser_unconfirmed_today` (Prometheus), а также отдельным алертом
+  `unconfirmed_today` (см. «Алерты»).
+- Ручной разбор: `logs/responses/responses_<дата>.txt` + проверка отклика на
+  hh.ru. Полный UI ручного разбора — в #7.
+
+## Типы ошибок и легаси-статусы
+
+- Канонический enum `ResponseErrorType` — `app/hh_client/error_types.py`:
+  `network`, `auth_required`, `layout_drift`, `response_failed`, `unconfirmed`,
+  `exception`.
+- `network` зарезервирован в enum, но в рамках #5 сетевые сбои Playwright не
+  выделяются в отдельный тип: транзиентные сбои исполнения пишутся как
+  `exception` и повторяются через `pending` до `MAX_RESPONSE_ATTEMPTS`. Так все
+  транзиентные сбои имеют единую политику повторов; выделение сетевых ошибок
+  отложено.
+- `layout_drift` в #5 пишется только в `ParsingLog` (парсинг) и не
+  классифицируется в `response_errors`/отклике.
+- Легаси-типы `auth_unknown`, `unknown_status`, `outcome_unknown` остаются в
+  старых записях и не мигрируются; миграция `0007_auth_required` переводит
+  только `auth` → `auth_required`. Серия из 3 `auth_unknown` по-прежнему
+  останавливает аккаунт на паузу авторизации; канонический `auth_required`
+  ставит паузу сразу.
+- Старые `wo_soprovod` не переклассифицируются и считаются успешными; старые
+  `outcome_unknown` остаются терминальным легаси без ручного разбора.
+
+## Пауза авторизации
+
+- Канонический `auth_required` **сразу** переводит аккаунт в состояние
+  `paused` без срока (`pause_until=None`, `manual_override=False`).
+- Пауза сохраняется через полночь (`pending`/отсутствующий state нового дня) и
+  рестарт worker; аккаунт на паузе не выбирает вакансии и не отправляет отклики.
+- Снятие паузы — только после обновления файла cookies и успешной проверки
+  фактической авторизации, либо после ручного возобновления из UI с такой же
+  проверкой; при неудачной проверке аккаунт остаётся/возвращается на паузе.
 
 ## Логи
 
@@ -61,8 +111,9 @@ LOG_MAX_TOTAL_BYTES=1073741824
 | `hhparser_vacancies_actual` | актуальных вакансий |
 | `hhparser_responses_today{outcome="success"}` | успешные отклики за МСК-день |
 | `hhparser_responses_today{outcome="unknown"}` | исходы `outcome_unknown` |
-| `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown`) |
-| `hhparser_auth_errors_last_hour` | `auth_required` за час |
+| `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown` и `unconfirmed`) |
+| `hhparser_auth_errors_last_hour` | `auth_required` за час (только канонический тип, без легаси `auth_unknown`) |
+| `hhparser_unconfirmed_today` | `unconfirmed` отклики за МСК-день (без `outcome_unknown`) |
 | `hhparser_last_parsing_age_seconds` | сколько секунд назад завершался парсинг (`-1` — не было) |
 | `hhparser_parsing_layout_drift_today` | failed-записи парсинга с `error_type=layout_drift` за МСК-день |
 | `hhparser_parsing_failures_today{error_type,selector}` | failed-записи парсинга за МСК-день в разрезе типа и селектора |
@@ -98,9 +149,17 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | Переменная | По умолчанию | Условие |
 |---|---|---|
 | `ALERT_MAX_PARSING_AGE_HOURS` | `6` | парсинг не запускался дольше N часов |
-| `ALERT_AUTH_STREAK` | `3` | N последних ошибок подряд — `auth` |
+| `ALERT_AUTH_STREAK` | `3` | N последних ошибок подряд — `auth_required` или легаси `auth_unknown` (ops-уведомление; сама пауза авторизации ставится сразу по первому `auth_required`) |
+| `ALERT_UNCONFIRMED_TODAY` | `1` | число `unconfirmed` за МСК-день ≥ N (отдельный алерт `unconfirmed_today`; `0` отключает) |
 | `ALERT_ZERO_RESPONSES_BY_HOUR` | `12` | после N:00 МСК 0 успешных откликов |
+| `ALERT_UNKNOWN_RATE` | `0.25` | доля `outcome_unknown` ≥ N при выборке не меньше `ALERT_UNKNOWN_MIN_TOTAL` |
+| `ALERT_UNKNOWN_MIN_TOTAL` | `5` | минимум успешных + `outcome_unknown` для алерта доли |
 | `ALERT_LAYOUT_DRIFT_HOURS` | `24` | failed-записи парсинга с `error_type=layout_drift` за последние N часов |
+
+Алерт `auth_required_streak` срабатывает по серии ошибок авторизации и не
+является триггером паузы: пауза авторизации ставится немедленно по первому
+каноническому `auth_required`. Легаси `auth_unknown` включается в ту же серию,
+чтобы старые записи не мешали обнаружению канонических ошибок.
 
 ### Как доставлять
 
@@ -115,6 +174,8 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | Симптом | Что проверить |
 |---|---|
 | `hhparser_last_parsing_age_seconds` растёт | `logs/worker.log`, cookies основного аккаунта (`cookies/<username>.txt`), `parsing_log.status` |
-| `auth_required` подряд | обновить файл cookies основного/проблемного аккаунта (worker подхватит его автоматически), проверить логин на hh.ru |
-| `outcome_unknown` много | открыть `logs/responses/responses_YYYY-MM-DD.txt`, проверить отклики вручную на hh.ru |
+| `auth_required` | обновить файл cookies основного/проблемного аккаунта (worker подхватит его автоматически и проверит авторизацию), проверить логин на hh.ru |
+| `auth_unknown` подряд | легаси-ошибка неопределённой авторизации; после серии из 3 аккаунт уходит на паузу авторизации — обновить cookies и проверить логин |
+| `outcome_unknown` много | легаси-статус без обязательного ручного разбора; открыть `logs/responses/responses_YYYY-MM-DD.txt`, при желании проверить отклики на hh.ru |
+| `unconfirmed` есть | открыть `logs/responses/responses_YYYY-MM-DD.txt`, проверить отклики на hh.ru; вакансия заблокирована для всех аккаунтов до ручного разбора, дневная квота списана (UI разбора в #7) |
 | Логи не чистятся | `LOG_LEVEL`/`LOGS_DIR` в контейнере, права на volume `LOGS_HOST_DIR` |

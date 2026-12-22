@@ -7,6 +7,12 @@ import logging
 from typing import TYPE_CHECKING
 
 from app.hh_client import page_utils
+from app.hh_client.response_errors import status_from_error_code
+from app.hh_client.response_status import ResponseStatus
+from app.hh_client.response_timing import (
+    POLL_INTERVAL_SECONDS,
+    VERIFY_OUTCOME_WAIT_SECONDS,
+)
 from app.hh_client.selectors.base import text_pattern_selector
 from app.hh_client.selectors.common import ARCHIVED_SELECTORS
 from app.hh_client.selectors.response import (
@@ -247,20 +253,111 @@ async def locate_letter_field(service: HHResponseService, page):
     return None
 
 
+# Единый порядок приоритетов классификации страницы hh.ru (сверху вниз):
+#   test modal → login → archived → attach → success → already responded →
+#   error code → error notification.
+# Пост-клик детекция и reload-верификация используют общий каскад
+# _classify_post_click_kind, чтобы порядок не расходился между сценариями.
+# detect_post_click_state продолжает каскад полем письма, выбором резюме и
+# модалкой «другая страна»; detect_pre_response_state — отдельный срез того
+# же порядка для страницы до клика:
+# login → archived → attach → respond → already responded.
+async def _classify_post_click_kind(
+    service: HHResponseService, page
+) -> tuple[str, object] | None:
+    """Общий каскад классификации состояния после клика/перезагрузки."""
+    if await service._is_test_modal(page):
+        return ("test", None)
+    if await service._is_login_required(page):
+        return ("login", None)
+    if await service._is_vacancy_archived(page):
+        return ("archived", None)
+    attach_btn = await service._find_attach_button(page)
+    if attach_btn is not None:
+        # Кнопка «Приложить письмо» появляется у уже отправленного отклика.
+        return ("attach", attach_btn)
+    if await service._has_success_marker(page):
+        return ("success", None)
+    if await service._is_already_responded(page):
+        return ("already", None)
+    code = await service._get_error_code(page)
+    if code:
+        return ("error", code)
+    if await service._has_error_notification(page):
+        return ("error", None)
+    return None
+
+
+def _status_from_classified(
+    kind: str, payload: object
+) -> ResponseStatus | None:
+    if kind == "test":
+        return ResponseStatus.TEST_REQUIRED
+    if kind == "login":
+        return ResponseStatus.AUTH_REQUIRED
+    if kind == "archived":
+        return ResponseStatus.ARCHIVED
+    if kind in ("attach", "success"):
+        return ResponseStatus.SUCCESS
+    if kind == "already":
+        return ResponseStatus.ALREADY_RESPONDED
+    if kind == "error":
+        code = payload if isinstance(payload, str) else None
+        return status_from_error_code(code) or ResponseStatus.FAILED
+    return None
+
+
 async def detect_pre_response_state(service: HHResponseService, page):
+    if await service._is_login_required(page):
+        return ("login_required", None)
+    if await service._is_vacancy_archived(page):
+        return ("archived", None)
     attach_btn = await service._find_attach_button(page)
     if attach_btn is not None:
         return ("attach", attach_btn)
-    if await service._is_vacancy_archived(page):
-        return ("archived", None)
-    if await service._is_login_required(page):
-        return ("login_required", None)
     sel, btn = await page_utils.first_visible_match(page, RESPOND_BUTTON_SELECTORS)
     if btn is not None:
         return ("respond", sel, btn)
     if await service._is_already_responded(page):
         return ("already_responded", None)
     return None
+
+
+async def verify_post_click_outcome(
+    service: HHResponseService, page
+) -> ResponseStatus:
+    """Проверить фактическое состояние вакансии после клика перезагрузкой.
+
+    Возвращает подтверждённый исход; если явного подтверждения или отказа нет,
+    возвращает UNCONFIRMED — неопределённость не превращается в успех.
+    После reload маркеры могут появиться не сразу, поэтому делаем короткий
+    poll_until до определённого состояния (таймаут/интервал — константы
+    модуля, тесты могут их подменять).
+    """
+    try:
+        await page.reload(wait_until="domcontentloaded", timeout=60000)
+    except Exception as e:
+        logger.warning(f"⚠️ Не удалось перезагрузить страницу для проверки: {e}")
+        return ResponseStatus.UNCONFIRMED
+
+    await service._handle_dialogs(page)
+
+    async def _probe() -> ResponseStatus | None:
+        classified = await _classify_post_click_kind(service, page)
+        if classified is None:
+            # Определённого исхода нет, продолжаем опрос до таймаута.
+            return None
+        return _status_from_classified(*classified)
+
+    verified = await page_utils.poll_until(
+        _probe,
+        timeout=VERIFY_OUTCOME_WAIT_SECONDS,
+        interval=POLL_INTERVAL_SECONDS,
+    )
+    if verified is None:
+        # По таймауту — только UNCONFIRMED, не успех.
+        return ResponseStatus.UNCONFIRMED
+    return verified
 
 
 async def detect_post_click_state(
@@ -271,13 +368,9 @@ async def detect_post_click_state(
 ):
     if await service._is_test_modal(page):
         return ("test", None)
-    if await service._is_other_country_modal(page):
-        return ("country", None)
-    attach_btn = await service._find_attach_button(page)
-    if attach_btn is not None:
-        return ("attach", attach_btn)
-    if await service._has_success_marker(page):
-        return ("success", None)
+    classified = await _classify_post_click_kind(service, page)
+    if classified is not None:
+        return classified
     field = await service._locate_letter_field(page)
     if field is not None:
         return ("letter_field", field)
@@ -291,13 +384,6 @@ async def detect_post_click_state(
         field = await service._locate_letter_field(page)
         if field is not None:
             return ("letter_field", field)
-    if await service._is_login_required(page):
-        return ("login", None)
-    code = await service._get_error_code(page)
-    if code:
-        return ("error", code)
-    if await service._has_error_notification(page):
-        return ("error", None)
-    if await service._is_already_responded(page):
-        return ("already", None)
+    if await service._is_other_country_modal(page):
+        return ("country", None)
     return None

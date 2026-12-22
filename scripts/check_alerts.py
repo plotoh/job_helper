@@ -7,6 +7,7 @@
 Пороги задаются переменными окружения:
     ALERT_MAX_PARSING_AGE_HOURS=6
     ALERT_AUTH_STREAK=3
+    ALERT_UNCONFIRMED_TODAY=1
     ALERT_ZERO_RESPONSES_BY_HOUR=12
     ALERT_UNKNOWN_RATE=0.25
     ALERT_UNKNOWN_MIN_TOTAL=5
@@ -27,15 +28,24 @@ from sqlalchemy import select
 from app.db import AsyncSessionLocal
 from app.db import stats as db_stats
 from app.db.models import ResponseError
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.layout_drift import LAYOUT_DRIFT_ERROR_TYPE
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, utc_now_naive
 
 MAX_PARSING_AGE_HOURS = float(os.environ.get("ALERT_MAX_PARSING_AGE_HOURS", "6"))
 AUTH_STREAK = int(os.environ.get("ALERT_AUTH_STREAK", "3"))
+UNCONFIRMED_TODAY = int(os.environ.get("ALERT_UNCONFIRMED_TODAY", "1"))
 ZERO_BY_HOUR = int(os.environ.get("ALERT_ZERO_RESPONSES_BY_HOUR", "12"))
 UNKNOWN_RATE = float(os.environ.get("ALERT_UNKNOWN_RATE", "0.25"))
 UNKNOWN_MIN_TOTAL = int(os.environ.get("ALERT_UNKNOWN_MIN_TOTAL", "5"))
 LAYOUT_DRIFT_HOURS = float(os.environ.get("ALERT_LAYOUT_DRIFT_HOURS", "24"))
+
+# Серия auth_required (и легаси auth_unknown) для ops-уведомления.
+# Не путать с паузой авторизации: она ставится сразу по первому auth_required.
+_AUTH_ERROR_TYPES = frozenset({
+    ResponseErrorType.AUTH_REQUIRED.value,
+    ResponseErrorType.AUTH_UNKNOWN.value,
+})
 
 
 async def _collect() -> tuple[list[dict], dict]:
@@ -52,9 +62,13 @@ async def _collect() -> tuple[list[dict], dict]:
         )
 
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
+        unconfirmed_today = await db_stats.unconfirmed_count_since(
+            session, start_of_day
+        )
 
         recent_types = (await session.execute(
             select(ResponseError.error_type)
+            .where(db_stats.NOT_UNKNOWN_ERROR)
             .order_by(ResponseError.created_at.desc())
             .limit(AUTH_STREAK)
         )).scalars().all()
@@ -102,12 +116,22 @@ async def _collect() -> tuple[list[dict], dict]:
         })
 
     if len(recent_types) >= AUTH_STREAK and all(
-        t == "auth" for t in recent_types
+        t in _AUTH_ERROR_TYPES for t in recent_types
     ):
         alerts.append({
             "code": "auth_required_streak",
             "message": (
-                f"{AUTH_STREAK} подряд ошибок auth_required — обновите cookies"
+                f"{AUTH_STREAK} подряд ошибок авторизации "
+                "(auth_required/auth_unknown) — обновите cookies"
+            ),
+        })
+
+    if UNCONFIRMED_TODAY > 0 and unconfirmed_today >= UNCONFIRMED_TODAY:
+        alerts.append({
+            "code": "unconfirmed_today",
+            "message": (
+                f"Неподтверждённых откликов сегодня: {unconfirmed_today} "
+                f"(порог {UNCONFIRMED_TODAY}) — требуется ручной разбор"
             ),
         })
 
@@ -139,6 +163,7 @@ async def _collect() -> tuple[list[dict], dict]:
         "responses_today_unknown": responses_unknown,
         "responses_today_unknown_rate": round(unknown_ratio, 4),
         "response_errors_last_hour": errors_last_hour,
+        "unconfirmed_today": unconfirmed_today,
         "recent_error_types": list(recent_types),
         "parsing_layout_drift_events": layout_drift_events,
         "parsing_layout_drift_selectors": layout_drift_selectors,

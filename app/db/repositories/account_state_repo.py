@@ -89,9 +89,10 @@ class AccountStateRepository:
             today: date,
             status: str,
             pause_until: Any = _UNSET,
+            manual_override: Any = _UNSET,
     ):
         """
-        Обновить статус и, опционально, время окончания паузы.
+        Обновить статус и, опционально, время окончания паузы / manual_override.
 
         Если pause_until не передан — поле не трогается.
         Если pause_until=None — поле явно очищается в БД.
@@ -100,6 +101,8 @@ class AccountStateRepository:
         values = {'status': status}
         if pause_until is not _UNSET:
             values['pause_until'] = pause_until  # может быть None — это очистит поле
+        if manual_override is not _UNSET:
+            values['manual_override'] = manual_override
         stmt = (
             update(AccountDailyState)
             .where(
@@ -127,3 +130,13 @@ class AccountStateRepository:
         )
         await self.session.execute(stmt)
         await self.session.commit()
+
+
+def is_auth_pause_state(state: Optional[AccountDailyState]) -> bool:
+    """Состояние дня «пауза авторизации»: paused без срока и без manual_override."""
+    return bool(
+        state is not None
+        and state.status == 'paused'
+        and state.pause_until is None
+        and not state.manual_override
+    )

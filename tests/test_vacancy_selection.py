@@ -75,6 +75,48 @@ async def test_terminal_status_blocks_forever(session):
     assert result is None
 
 
+async def test_auth_required_does_not_block_vacancy_in_pool(session):
+    """auth_required — пауза аккаунта, а не терминальный статус вакансии."""
+    account, vacancy = await _seed(session)
+    other = Account(id=2, tg_username="other", resume_id="res2")
+    session.add(other)
+    await session.commit()
+    await _add_response(session, account, vacancy, "auth_required", minutes_ago=5)
+
+    # Запись факта отклика сохранена в БД.
+    stored = (await session.execute(
+        text(
+            "SELECT response_status FROM account_vacancy "
+            "WHERE account_id = :aid AND hh_id = :vid"
+        ),
+        {"aid": account.id, "vid": vacancy.hh_id},
+    )).scalar_one()
+    assert stored == "auth_required"
+
+    # Вакансия остаётся в пуле и для этого аккаунта, и для других.
+    for account_id in (account.id, other.id):
+        result = await VacancyRepository(session).get_random_unresponded(
+            account_id, include_junior=True, include_senior=True
+        )
+        assert result is not None
+        assert result.hh_id == vacancy.hh_id
+
+
+async def test_unconfirmed_blocks_vacancy_for_all_accounts(session):
+    """unconfirmed блокирует вакансию для всех аккаунтов до ручного разбора."""
+    account, vacancy = await _seed(session)
+    other = Account(id=2, tg_username="other", resume_id="res2")
+    session.add(other)
+    await session.commit()
+    await _add_response(session, account, vacancy, "unconfirmed", minutes_ago=5)
+
+    for account_id in (account.id, other.id):
+        result = await VacancyRepository(session).get_random_unresponded(
+            account_id, include_junior=True, include_senior=True
+        )
+        assert result is None
+
+
 async def test_freshness_boundaries(session):
     """Возраст вакансии → шкала свежести (границы с запасом в минуту)."""
     now = utc_now_naive()

@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import stats as db_stats
 from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
+from app.db.repositories.account_state_repo import is_auth_pause_state
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
 from app.web.deps import get_session
@@ -35,6 +37,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         session, start_of_day
     )
     errors_today_total = await db_stats.errors_since(session, start_of_day)
+    unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     parsing_failures_today = await db_stats.parsing_failures_since(
         session, start_of_day
     )
@@ -49,9 +52,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
     for acc in accounts:
         acc_id = int(acc.id)  # legacy Column-модель: id типизирован как Column[int]
         state = states.get(acc_id)
-        resp_acc, unknown_acc, tests_acc = db_stats.responses_for_account(
-            response_counts, acc_id
-        )
+        resp_acc = db_stats.responses_for_account(response_counts, acc_id)
         accounts_data.append({
             "id": acc.id,
             "username": acc.tg_username,
@@ -65,9 +66,11 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
                 if state and state.pause_until else None
             ),
             "manual_override": bool(state.manual_override) if state else False,
-            "responses_today": resp_acc,
-            "unknown_today": unknown_acc,
-            "tests_today": tests_acc,
+            "auth_paused": is_auth_pause_state(state),
+            "responses_today": resp_acc.success,
+            "unknown_today": resp_acc.unknown,
+            "unconfirmed_today": resp_acc.unconfirmed,
+            "tests_today": resp_acc.tests,
             "errors_today": error_counts.get(acc_id, 0),
         })
 
@@ -77,6 +80,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         "accounts_total": total_accounts,
         "responses_today": responses_success,
         "unknown_today": responses_unknown,
+        "unconfirmed_today": unconfirmed_today,
         "unknown_rate_today": round(
             db_stats.unknown_rate(responses_success, responses_unknown), 4
         ),
@@ -139,8 +143,9 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         session, start_of_day
     )
     errors_last_hour = await db_stats.errors_since(session, hour_ago)
+    unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     auth_errors_last_hour = await db_stats.errors_since(
-        session, hour_ago, error_type="auth"
+        session, hour_ago, error_type=ResponseErrorType.AUTH_REQUIRED.value
     )
     last_parsing = await db_stats.last_parsing_at(session)
     parsing_age = (
@@ -161,6 +166,8 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         "# TYPE hhparser_responses_today gauge",
         f'hhparser_responses_today{{outcome="success"}} {responses_success}',
         f'hhparser_responses_today{{outcome="unknown"}} {responses_unknown}',
+        "# TYPE hhparser_unconfirmed_today gauge",
+        f"hhparser_unconfirmed_today {unconfirmed_today}",
         "# TYPE hhparser_outcome_unknown_rate_today gauge",
         "hhparser_outcome_unknown_rate_today "
         f"{db_stats.unknown_rate(responses_success, responses_unknown):.4f}",

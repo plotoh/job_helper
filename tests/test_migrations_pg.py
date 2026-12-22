@@ -371,6 +371,59 @@ def test_0006_adds_parsing_log_drift_columns_without_data_loss(alembic_cfg):
     assert row == "legacy error||"
 
 
+def test_0007_migrates_auth_to_auth_required_in_response_errors(alembic_cfg):
+    """Миграция 0007 обновляет auth -> auth_required в response_errors."""
+    asyncio.run(_reset_schema())
+    command.upgrade(alembic_cfg, "0006_parsing_log_drift")
+
+    # Нужны account и vacancy для FK
+    asyncio.run(_execute(
+        "INSERT INTO accounts (id, tg_username, resume_id) VALUES (1, 'test', 'res1')"
+    ))
+    asyncio.run(_execute(
+        "INSERT INTO vacancies (hh_id, title, url, level) VALUES ('v1', 'Test', 'https://hh.ru/v1', 'regular')"
+    ))
+    asyncio.run(_execute(
+        "INSERT INTO response_errors (account_id, vacancy_id, error_text, error_type) "
+        "VALUES (1, 'v1', 'old auth error', 'auth')"
+    ))
+    asyncio.run(_execute(
+        "INSERT INTO response_errors (account_id, vacancy_id, error_text, error_type) "
+        "VALUES (1, 'v1', 'another auth error', 'auth')"
+    ))
+    asyncio.run(_execute(
+        "INSERT INTO response_errors (account_id, vacancy_id, error_text, error_type) "
+        "VALUES (1, 'v1', 'other error', 'response_failed')"
+    ))
+    asyncio.run(_execute(
+        "INSERT INTO response_errors (account_id, vacancy_id, error_text, error_type) "
+        "VALUES (1, 'v1', 'legacy unknown', 'outcome_unknown')"
+    ))
+
+    command.upgrade(alembic_cfg, "head")
+
+    # Проверяем, что auth обновились в auth_required
+    auth_required_count = asyncio.run(_scalar(
+        "SELECT count(*) FROM response_errors WHERE error_type = 'auth_required'"
+    ))
+    assert int(auth_required_count) == 2
+
+    # Проверяем, что другие типы не изменились
+    response_failed_count = asyncio.run(_scalar(
+        "SELECT count(*) FROM response_errors WHERE error_type = 'response_failed'"
+    ))
+    assert int(response_failed_count) == 1
+    legacy_unknown_count = asyncio.run(_scalar(
+        "SELECT count(*) FROM response_errors WHERE error_type = 'outcome_unknown'"
+    ))
+    assert int(legacy_unknown_count) == 1
+
+    auth_count = asyncio.run(_scalar(
+        "SELECT count(*) FROM response_errors WHERE error_type = 'auth'"
+    ))
+    assert int(auth_count) == 0
+
+
 def test_0004_backfills_legacy_null_counters(alembic_cfg):
     """Строка, вставленная в обход ORM с NULL-счётчиками, чинится миграцией."""
     asyncio.run(_reset_schema())

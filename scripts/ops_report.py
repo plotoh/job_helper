@@ -11,6 +11,7 @@ from pathlib import Path
 from app.config import settings
 from app.db import AsyncSessionLocal
 from app.db import stats as db_stats
+from app.hh_client.error_types import ResponseErrorType
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, utc_now_naive
 
 
@@ -41,7 +42,10 @@ async def _collect() -> dict:
         )
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
         auth_errors_last_hour = await db_stats.errors_since(
-            session, hour_ago, error_type="auth"
+            session, hour_ago, error_type=ResponseErrorType.AUTH_REQUIRED.value
+        )
+        unconfirmed_today = await db_stats.unconfirmed_count_since(
+            session, start_of_day
         )
         last_parsing = await db_stats.last_parsing_at(session)
 
@@ -54,6 +58,7 @@ async def _collect() -> dict:
             "unknown": responses_unknown,
         },
         "response_errors_last_hour": errors_last_hour,
+        "unconfirmed_today": unconfirmed_today,
         "auth_errors_last_hour": auth_errors_last_hour,
         "last_parsing_at_utc": last_parsing.isoformat() if last_parsing else None,
         "last_parsing_age_seconds": (

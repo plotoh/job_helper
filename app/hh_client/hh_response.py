@@ -11,6 +11,7 @@ import logging
 from playwright.async_api import BrowserContext
 
 from app.hh_client import debug_dump, page_utils, response_actions, response_states
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.interfaces import IResponseService
 from app.hh_client.response_errors import (
     AuthUndeterminedError,
@@ -198,6 +199,26 @@ class HHResponseService(IResponseService):
     async def _attach_cover_letter(self, page, message: str) -> ResponseStatus:
         return await response_actions.attach_cover_letter(self, page, message)
 
+    async def _attach_and_verify(self, page, message: str) -> ResponseStatus:
+        """Приложить письмо и подтвердить исход перезагрузкой страницы.
+
+        WO_SOPROVOD/FAILED/TEST_REQUIRED — легаси-исходы прикладывания без
+        переклассификации. SUCCESS/OUTCOME_UNKNOWN подтверждаем фактическим
+        состоянием вакансии после reload (подтверждённый SUCCESS не теряется,
+        если reload показывает only already_responded).
+        """
+        status = await self._attach_cover_letter(page, message)
+        if status not in (
+            ResponseStatus.SUCCESS,
+            ResponseStatus.OUTCOME_UNKNOWN,
+        ):
+            return status
+        return await self._verify_and_dump(
+            page,
+            "unconfirmed_after_attach",
+            confirmed_success=status == ResponseStatus.SUCCESS,
+        )
+
     # ---------- Основной метод ----------
 
     async def respond_to_vacancy(
@@ -211,7 +232,7 @@ class HHResponseService(IResponseService):
             logger.error("❓ Авторизация не определена: %s", e)
             return ResponseResult(
                 status=ResponseStatus.FAILED,
-                error_type="auth_unknown",
+                error_type=ResponseErrorType.AUTH_UNKNOWN.value,
                 details=str(e),
                 transient=True,
                 screenshot=self._last_debug_screenshot,
@@ -220,7 +241,7 @@ class HHResponseService(IResponseService):
             logger.error("❌ Транзиентный сбой отклика: %s", e)
             return ResponseResult(
                 status=ResponseStatus.FAILED,
-                error_type="exception",
+                error_type=ResponseErrorType.EXCEPTION.value,
                 details=str(e),
                 transient=True,
                 screenshot=self._last_debug_screenshot,
@@ -232,7 +253,7 @@ class HHResponseService(IResponseService):
             return ResponseResult(
                 status=ResponseStatus.FAILED,
                 raw_status=raw,
-                error_type="unknown_status",
+                error_type=ResponseErrorType.UNKNOWN_STATUS.value,
                 details=f"unknown status: {raw!r}",
                 screenshot=self._last_debug_screenshot,
             )
@@ -254,6 +275,30 @@ class HHResponseService(IResponseService):
         return await response_states.detect_post_click_state(
             self, page, resume_id, resume_state
         )
+
+    async def _verify_post_click_outcome(self, page) -> ResponseStatus:
+        return await response_states.verify_post_click_outcome(self, page)
+
+    async def _verify_and_dump(
+        self, page, dump_tag: str, *, confirmed_success: bool = False
+    ) -> ResponseStatus:
+        """Верифицировать исход reload'ом; при UNCONFIRMED сохранить дамп.
+
+        confirmed_success=True означает, что успех уже был подтверждён
+        маркером до перезагрузки: если после reload hh.ru показывает только
+        «уже откликались» (маркер успеха мог не отрисоваться), сохраняем
+        подтверждённый SUCCESS, а не понижаем его до ALREADY_RESPONDED.
+        """
+        verified = await self._verify_post_click_outcome(page)
+        if confirmed_success and verified == ResponseStatus.ALREADY_RESPONDED:
+            logger.info(
+                "✅ Подтверждённый успех сохранён после reload "
+                "(на странице только already_responded)"
+            )
+            verified = ResponseStatus.SUCCESS
+        if verified == ResponseStatus.UNCONFIRMED:
+            await self._dump_page_debug(page, dump_tag)
+        return verified
 
     async def _wait_for_submit_outcome(self, page):
         return await response_actions.wait_for_submit_outcome(self, page)
@@ -311,8 +356,8 @@ class HHResponseService(IResponseService):
 
             kind = state[0]
             if kind == "attach":
-                logger.debug("🔬 [diag] есть кнопка 'Приложить' → _attach_cover_letter")
-                return await self._attach_cover_letter(page, message)
+                logger.debug("🔬 [diag] есть кнопка 'Приложить' → _attach_and_verify")
+                return await self._attach_and_verify(page, message)
             if kind == "archived":
                 logger.info("📦 Вакансия в архиве — пропускаем")
                 return ResponseStatus.ARCHIVED
@@ -361,13 +406,12 @@ class HHResponseService(IResponseService):
                 break
 
             if state is None:
-                if await self._is_already_responded(page):
-                    return ResponseStatus.ALREADY_RESPONDED
-                if await self._has_success_marker(page):
-                    return ResponseStatus.SUCCESS
-                logger.warning("❌ Ни поля письма, ни признаков успеха")
-                await self._dump_page_debug(page, "no_field_no_success")
-                return ResponseStatus.OUTCOME_UNKNOWN
+                # Ни попапа, ни маркера — проверяем фактическое состояние
+                # вакансии перезагрузкой; неопределённость не считаем успехом.
+                logger.info("🔎 Проверяем фактическое состояние после клика")
+                return await self._verify_and_dump(
+                    page, "unconfirmed_after_click"
+                )
 
             kind = state[0]
             if kind == "test":
@@ -378,9 +422,13 @@ class HHResponseService(IResponseService):
                 await self._dump_page_debug(page, "login_required_after_click")
                 return ResponseStatus.AUTH_REQUIRED
             if kind == "attach":
-                return await self._attach_cover_letter(page, message)
+                return await self._attach_and_verify(page, message)
             if kind == "success":
-                return ResponseStatus.SUCCESS
+                # Маркер на текущей странице — ещё не подтверждение:
+                # перезагружаем и проверяем фактическое состояние вакансии.
+                return await self._verify_and_dump(
+                    page, "success_not_verified", confirmed_success=True
+                )
             if kind == "already":
                 return ResponseStatus.ALREADY_RESPONDED
             if kind == "error":
@@ -391,7 +439,17 @@ class HHResponseService(IResponseService):
                     await self._dump_page_debug(page, "response_error")
                 return status
             if kind == "letter_field":
-                return await self._submit_letter(page, state[1], message)
+                status = await self._submit_letter(page, state[1], message)
+                if status in (
+                    ResponseStatus.SUCCESS,
+                    ResponseStatus.OUTCOME_UNKNOWN,
+                ):
+                    return await self._verify_and_dump(
+                        page,
+                        "unconfirmed_after_submit",
+                        confirmed_success=status == ResponseStatus.SUCCESS,
+                    )
+                return status
 
             logger.warning(f"❓ Неизвестное состояние после клика: {kind}")
             return ResponseStatus.FAILED

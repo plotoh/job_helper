@@ -17,7 +17,10 @@ class ResponseResult:
     # Исходная строка статуса, если сервис вернул значение вне enum
     # (status тогда FAILED, сюда попадает оригинал для диагностики).
     raw_status: Optional[str] = None
-    # Тип ошибки для response_errors: exception / unknown_status / auth / ...
+    # Тип ошибки для response_errors: канонические типы (network,
+    # auth_required, layout_drift, response_failed, unconfirmed, exception)
+    # и легаси (outcome_unknown, auth_unknown, unknown_status); старый 'auth'
+    # не используется.
     error_type: Optional[str] = None
     details: str = ""
     # Transient = сбой исполнения (браузер/страница), а не терминальный исход:

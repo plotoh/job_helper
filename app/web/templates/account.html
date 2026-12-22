@@ -23,7 +23,7 @@
             {% if state %}
                 Сделано: {{ state.done_count }} / {{ state.daily_limit }},
                 Статус: <span class="status-{{ state.status }}">{{ state.status }}</span>
-                {% if state.pause_until %} (пауза до {{ state.pause_until|msk }}){% endif %}
+                {% if auth_paused %} (пауза авторизации){% elif state.pause_until %} (пауза до {{ state.pause_until|msk }}){% endif %}
             {% else %}
                 Нет данных
             {% endif %}

@@ -7,6 +7,7 @@
 from dataclasses import dataclass
 from typing import Optional
 
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.response_status import (
     SUCCESS_STATUSES,
     ResponseStatus,
@@ -31,6 +32,13 @@ def outcome_effects(
     outcome_unknown: дневная квота расходуется (done_count++), но вакансия
     для других аккаунтов не закрывается (used_count не трогаем) — это
     осознанное решение, см. docs/OPS.md.
+
+    unconfirmed: консервативно списываем дневной лимит (increment_done=True),
+    но НЕ увеличиваем used_count, error_type="unconfirmed". Глобальная
+    блокировка вакансии для всех аккаунтов до ручного разбора реализуется
+    через mark_responded(status='unconfirmed') и NOT EXISTS по любому
+    аккаунту с response_status='unconfirmed' в
+    VacancyRepository.get_random_unresponded.
     """
     if status_value in SUCCESS_STATUSES:
         return OutcomeEffects(increment_used=True, increment_done=True)
@@ -38,28 +46,35 @@ def outcome_effects(
     if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
         return OutcomeEffects(
             increment_done=True,
-            error_type="outcome_unknown",
+            error_type=ResponseErrorType.OUTCOME_UNKNOWN.value,
             error_text="нет маркера успеха: результат отклика неизвестен",
         )
 
     if status_value == ResponseStatus.FAILED.value:
         if raw_status and raw_status != ResponseStatus.FAILED.value:
             return OutcomeEffects(
-                error_type="unknown_status",
+                error_type=ResponseErrorType.UNKNOWN_STATUS.value,
                 error_text=f"unknown status: {raw_status!r}",
             )
         return OutcomeEffects(
-            error_type="response_failed",
+            error_type=ResponseErrorType.RESPONSE_FAILED.value,
             error_text="response_failed",
         )
 
     if status_value == ResponseStatus.AUTH_REQUIRED.value:
         return OutcomeEffects(
-            error_type="auth",
+            error_type=ResponseErrorType.AUTH_REQUIRED.value,
             error_text="auth_required: cookies expired",
         )
 
     if status_value == ResponseStatus.ARCHIVED.value:
         return OutcomeEffects(deactivate_vacancy=True)
+
+    if status_value == ResponseStatus.UNCONFIRMED.value:
+        return OutcomeEffects(
+            increment_done=True,
+            error_type=ResponseErrorType.UNCONFIRMED.value,
+            error_text="unconfirmed: отклик не подтверждён, требуется ручной разбор",
+        )
 
     return OutcomeEffects()

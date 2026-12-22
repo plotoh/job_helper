@@ -50,6 +50,7 @@
     <div class="stat-item"><strong>Аккаунтов:</strong> <span id="accounts-count">0</span></div>
     <div class="stat-item"><strong>Откликов сегодня:</strong> <span id="responses-today">0</span></div>
     <div class="stat-item"><strong>Неизвестных исходов:</strong> <span id="unknown-today">0</span></div>
+    <div class="stat-item"><strong>Неподтверждённых сегодня:</strong> <span id="unconfirmed-today">0</span></div>
     <div class="stat-item"><strong>Ошибок сегодня:</strong> <span id="errors-today">0</span></div>
 </div>
 <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -227,6 +228,7 @@
                 document.getElementById('accounts-count').textContent = data.accounts_total;
                 document.getElementById('responses-today').textContent = data.responses_today;
                 document.getElementById('unknown-today').textContent = data.unknown_today ?? 0;
+                document.getElementById('unconfirmed-today').textContent = data.unconfirmed_today ?? 0;
                 document.getElementById('errors-today').textContent = data.errors_today;
 
                 const tbody = document.getElementById('accounts-body');
@@ -234,13 +236,16 @@
                 data.accounts.forEach(acc => {
                     const tr = document.createElement('tr');
                     const statusClass = `status-${acc.status}`;
+                    const statusLabel = acc.auth_paused
+                        ? 'paused (пауза авторизации)'
+                        : acc.status;
                     const pauseInfo = acc.pause_until ? `до ${new Date(acc.pause_until).toLocaleString()}` : '';
                     tr.innerHTML = `
                         <td><a href="/accounts/${acc.id}">${acc.id}</a></td>
                         <td>${escapeHtml(acc.username)}</td>
                         <td>${escapeHtml(acc.resume_id)}</td>
                         <td>${acc.done} / ${acc.limit}</td>
-                        <td class="${escapeHtml(statusClass)}">${escapeHtml(acc.status)} ${pauseInfo}</td>
+                        <td class="${escapeHtml(statusClass)}">${escapeHtml(statusLabel)} ${pauseInfo}</td>
                         <td>
     <button class="btn-pause" onclick="setPause(${acc.id})">⏸ Пауза</button>
     <button class="btn-resume" onclick="resume(${acc.id})">▶ Обычный режим</button>

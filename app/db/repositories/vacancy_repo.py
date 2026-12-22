@@ -19,7 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.db.models import AccountVacancy, Vacancy
 from app.hh_client.base_interfaces import IVacancyRepository
-from app.hh_client.response_status import PENDING_STATUS, TERMINAL_STATUSES
+from app.hh_client.response_status import (
+    PENDING_STATUS,
+    TERMINAL_STATUSES,
+    ResponseStatus,
+)
 from app.utils.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
@@ -177,12 +181,25 @@ class VacancyRepository(IVacancyRepository):
             .exists()
         )
 
+        # unconfirmed блокирует вакансию глобально для всех аккаунтов
+        # до ручного разбора (см. GLOSSARY «Неподтверждённый отклик»).
+        unconfirmed_anywhere = (
+            sa_select(AccountVacancy.hh_id)
+            .where(AccountVacancy.hh_id == Vacancy.hh_id)
+            .where(
+                AccountVacancy.response_status
+                == ResponseStatus.UNCONFIRMED.value
+            )
+            .exists()
+        )
+
         stmt = (
             sa_select(Vacancy)
             .where(Vacancy.is_actual == True)  # noqa: E712
             .where(Vacancy.used_count < settings.MAX_USES_PER_VACANCY)
             .where(Vacancy.level.in_(levels))
             .where(not_(already_responded))
+            .where(not_(unconfirmed_anywhere))
         )
 
         if skip_test_required_by_others:
