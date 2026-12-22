@@ -155,9 +155,45 @@ async def test_unconfirmed_separate_from_auth_streak_and_error_metrics(
     alerts, metrics = await _collect()
     assert "auth_required_streak" not in _codes(alerts)
     assert "outcome_unknown_rate" not in _codes(alerts)
+    assert "unconfirmed_today" in _codes(alerts)
     assert metrics["recent_error_types"] == []
     assert metrics["response_errors_last_hour"] == 0
     assert metrics["unconfirmed_today"] == 3
+
+
+async def test_auth_streak_accepts_legacy_auth_unknown(alerts_factory):
+    """Легаси auth_unknown не мешает срабатыванию серии auth_required."""
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+    async with alerts_factory() as session:
+        _seed_fresh_parsing(session, now)
+        session.add(Account(id=1, tg_username="tester", resume_id="r"))
+        session.add(
+            AccountVacancy(
+                account_id=1, hh_id="ok1", responded=True,
+                response_status="success",
+                response_date=day_start + timedelta(hours=2),
+            )
+        )
+        for i, error_type in enumerate(
+            ["auth_required", "auth_unknown", "auth_required"]
+        ):
+            session.add(
+                ResponseError(
+                    account_id=1, vacancy_id="v1",
+                    error_text=error_type, error_type=error_type,
+                    created_at=now - timedelta(minutes=i + 1),
+                )
+            )
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert "auth_required_streak" in _codes(alerts)
+    assert metrics["recent_error_types"] == [
+        "auth_required", "auth_unknown", "auth_required"
+    ]
 
 
 async def test_outcome_unknown_rate_alert(alerts_factory):

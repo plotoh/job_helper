@@ -160,6 +160,10 @@ async def test_stats_and_metrics(client, web_factory):
                     account_id=1, vacancy_id="v1",
                     error_text="auth_required", error_type="auth_required", created_at=now,
                 ),
+                ResponseError(
+                    account_id=1, vacancy_id="v1",
+                    error_text="auth_unknown", error_type="auth_unknown", created_at=now,
+                ),
             ]
         )
         await session.commit()
@@ -168,13 +172,14 @@ async def test_stats_and_metrics(client, web_factory):
     assert stats["responses_today"] == 1
     assert stats["unknown_today"] == 1
     assert stats["unconfirmed_today"] == 1
-    # outcome_unknown/unconfirmed НЕ входят в ошибки: только auth_required
-    assert stats["errors_today"] == 1
+    # outcome_unknown/unconfirmed НЕ входят в ошибки; auth_unknown — ошибка,
+    # но не попадает в отдельную метрику auth_errors_last_hour.
+    assert stats["errors_today"] == 2
     acc = stats["accounts"][0]
     assert acc["done"] == 5
     assert acc["unknown_today"] == 1
     assert acc["unconfirmed_today"] == 1
-    assert acc["errors_today"] == 1
+    assert acc["errors_today"] == 2
 
     metrics = client.get("/metrics").text
     assert "hhparser_accounts_total 1" in metrics

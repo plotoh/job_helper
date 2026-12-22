@@ -106,7 +106,10 @@ async def test_errors_since_counts_null_error_type(
         test_account.id, test_vacancy.hh_id, "unknown", "outcome_unknown"
     )
     await repo.add(
-        test_account.id, test_vacancy.hh_id, "auth_required", "auth_unknown"
+        test_account.id, test_vacancy.hh_id, "auth_required", "auth_required"
+    )
+    await repo.add(
+        test_account.id, test_vacancy.hh_id, "auth_unknown", "auth_unknown"
     )
     await repo.add(
         test_account.id, test_vacancy.hh_id, "unconfirmed", "unconfirmed"
@@ -114,8 +117,9 @@ async def test_errors_since_counts_null_error_type(
 
     since = datetime(2020, 1, 1)
     # unconfirmed не входит в ошибки доли ошибок (отдельная метрика/счётчик).
-    assert await errors_since(session, since) == 2
+    assert await errors_since(session, since) == 3
     assert await errors_since(session, since, error_type="outcome_unknown") == 1
+    assert await errors_since(session, since, error_type="auth_required") == 1
     assert await errors_since(session, since, error_type="auth_unknown") == 1
     assert await errors_since(session, since, error_type="unconfirmed") == 1
 
