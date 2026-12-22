@@ -69,8 +69,14 @@ LOG_MAX_TOTAL_BYTES=1073741824
   `exception` и повторяются через `pending` до `MAX_RESPONSE_ATTEMPTS`. Так все
   транзиентные сбои имеют единую политику повторов; выделение сетевых ошибок
   отложено.
-- `layout_drift` в #5 пишется только в `ParsingLog` (парсинг) и не
-  классифицируется в `response_errors`/отклике.
+- `layout_drift` в отклике — не попытка аккаунта: пишется отдельной записью в
+  `response_errors` с `error_type='layout_drift'` и debug-дампом, не списывает
+  `done_count`/`used_count`, не сливается с `failed`/`outcome_unknown`.
+  Вакансия остаётся в пуле и возвращается в выбор после исправления селектора.
+- `wo_soprovod` ставится только при явном подтверждении hh.ru, что отклик ушёл
+  без сопроводительного письма; помечается отдельно от `success` с письмом в
+  статусе и метриках. Провал прикладывания письма (нет кнопки/поля, ошибка
+  клика/заполнения/отправки) — `failed` или `unconfirmed`, не успех.
 - Легаси-типы `auth_unknown`, `unknown_status`, `outcome_unknown` остаются в
   старых записях и не мигрируются; миграция `0007_auth_required` переводит
   только `auth` → `auth_required`. Серия из 3 `auth_unknown` по-прежнему
@@ -109,13 +115,15 @@ LOG_MAX_TOTAL_BYTES=1073741824
 |---|---|
 | `hhparser_accounts_total` | всего аккаунтов |
 | `hhparser_vacancies_actual` | актуальных вакансий |
-| `hhparser_responses_today{outcome="success"}` | успешные отклики за МСК-день |
+| `hhparser_responses_today{outcome="success"}` | успешные отклики за МСК-день (включая `wo_soprovod`) |
 | `hhparser_responses_today{outcome="unknown"}` | исходы `outcome_unknown` |
+| `hhparser_wo_soprovod_today` | подтверждённые отклики без письма (`wo_soprovod`) за МСК-день |
 | `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown` и `unconfirmed`) |
 | `hhparser_auth_errors_last_hour` | `auth_required` за час (только канонический тип, без легаси `auth_unknown`) |
 | `hhparser_unconfirmed_today` | `unconfirmed` отклики за МСК-день (без `outcome_unknown`) |
 | `hhparser_last_parsing_age_seconds` | сколько секунд назад завершался парсинг (`-1` — не было) |
 | `hhparser_parsing_layout_drift_today` | failed-записи парсинга с `error_type=layout_drift` за МСК-день |
+| `hhparser_response_layout_drift_today` | ошибки отклика с `error_type=layout_drift` за МСК-день |
 | `hhparser_parsing_failures_today{error_type,selector}` | failed-записи парсинга за МСК-день в разрезе типа и селектора |
 
 Снимок в JSON (включая размер `LOGS_DIR`):
@@ -155,6 +163,7 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | `ALERT_UNKNOWN_RATE` | `0.25` | доля `outcome_unknown` ≥ N при выборке не меньше `ALERT_UNKNOWN_MIN_TOTAL` |
 | `ALERT_UNKNOWN_MIN_TOTAL` | `5` | минимум успешных + `outcome_unknown` для алерта доли |
 | `ALERT_LAYOUT_DRIFT_HOURS` | `24` | failed-записи парсинга с `error_type=layout_drift` за последние N часов |
+| `ALERT_RESPONSE_LAYOUT_DRIFT_HOURS` | `24` | ошибки отклика с `error_type=layout_drift` за последние N часов (алерт `response_layout_drift`) |
 
 Алерт `auth_required_streak` срабатывает по серии ошибок авторизации и не
 является триггером паузы: пауза авторизации ставится немедленно по первому
