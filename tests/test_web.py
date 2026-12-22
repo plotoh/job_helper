@@ -261,6 +261,45 @@ async def test_stats_and_metrics_expose_parsing_layout_drift(client, web_factory
     ) in metrics
 
 
+async def test_stats_and_metrics_expose_response_layout_drift_and_wo_soprovod(
+    client, web_factory
+):
+    await _seed_account(web_factory)
+    now = utc_now_naive()
+    async with web_factory() as session:
+        session.add_all([
+            AccountVacancy(
+                account_id=1, hh_id="v1", responded=True,
+                response_status="wo_soprovod", response_date=now,
+            ),
+            AccountVacancy(
+                account_id=1, hh_id="v2", responded=True,
+                response_status="success", response_date=now,
+            ),
+            ResponseError(
+                account_id=1, vacancy_id="v1",
+                error_text="дрейф вёрстки: кнопка отклика не найдена",
+                error_type=LAYOUT_DRIFT_ERROR_TYPE, created_at=now,
+            ),
+        ])
+        await session.commit()
+
+    stats = client.get("/api/stats").json()
+    assert stats["wo_soprovod_today"] == 1
+    assert stats["success_with_letter_today"] == 1
+    assert stats["responses_today"] == 2
+    assert stats["response_layout_drift_today"] == 1
+    assert stats["accounts"][0]["wo_soprovod_today"] == 1
+    assert stats["accounts"][0]["success_with_letter_today"] == 1
+    assert stats["accounts"][0]["responses_today"] == 2
+
+    metrics = client.get("/metrics").text
+    assert "hhparser_success_with_letter_today 1" in metrics
+    assert "hhparser_wo_soprovod_today 1" in metrics
+    assert 'hhparser_responses_today{outcome="success"} 2' in metrics
+    assert "hhparser_response_layout_drift_today 1" in metrics
+
+
 async def test_stats_expose_unknown_rate(client, web_factory):
     await _seed_account(web_factory)
     now = utc_now_naive()

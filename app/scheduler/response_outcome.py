@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from app.hh_client.error_types import ResponseErrorType
+from app.hh_client.layout_drift import RESPONSE_LAYOUT_DRIFT_DEFAULT_DETAILS
 from app.hh_client.response_status import (
     SUCCESS_STATUSES,
     ResponseStatus,
@@ -26,6 +27,8 @@ class OutcomeEffects:
 def outcome_effects(
     status_value: str,
     raw_status: Optional[str] = None,
+    *,
+    details: Optional[str] = None,
 ) -> OutcomeEffects:
     """Какие записи сделать в транзакции результата отклика.
 
@@ -39,9 +42,19 @@ def outcome_effects(
     через mark_responded(status='unconfirmed') и NOT EXISTS по любому
     аккаунту с response_status='unconfirmed' в
     VacancyRepository.get_random_unresponded.
+
+    layout_drift: не попытка аккаунта — не трогаем used_count и дневной
+    лимит, пишем отдельную ошибку с error_type="layout_drift"; статус
+    не терминальный, поэтому вакансия остаётся доступной в пуле.
     """
     if status_value in SUCCESS_STATUSES:
         return OutcomeEffects(increment_used=True, increment_done=True)
+
+    if status_value == ResponseStatus.LAYOUT_DRIFT.value:
+        return OutcomeEffects(
+            error_type=ResponseErrorType.LAYOUT_DRIFT.value,
+            error_text=details or RESPONSE_LAYOUT_DRIFT_DEFAULT_DETAILS,
+        )
 
     if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
         return OutcomeEffects(

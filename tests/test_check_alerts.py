@@ -284,6 +284,63 @@ async def test_parsing_layout_drift_older_than_window_ignored(alerts_factory):
     assert metrics["parsing_layout_drift_events"] == 0
 
 
+async def test_response_layout_drift_alert(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+    async with alerts_factory() as session:
+        _seed_fresh_parsing(session, now)
+        session.add_all([
+            Account(id=1, tg_username="tester", resume_id="r"),
+            AccountVacancy(
+                account_id=1, hh_id="ok1", responded=True,
+                response_status="success",
+                response_date=day_start + timedelta(hours=2),
+            ),
+            ResponseError(
+                account_id=1, vacancy_id="v1",
+                error_text="дрейф вёрстки: кнопка отклика не найдена",
+                error_type=LAYOUT_DRIFT_ERROR_TYPE,
+                created_at=now - timedelta(minutes=10),
+            ),
+        ])
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert _codes(alerts) == {"response_layout_drift"}
+    assert metrics["response_layout_drift_events"] == 1
+    assert metrics["parsing_layout_drift_events"] == 0
+
+
+async def test_wo_soprovod_has_separate_metric(alerts_factory):
+    from scripts.check_alerts import _collect
+
+    now = utc_now_naive()
+    day_start = msk_day_start_utc_naive(date(2026, 12, 14))
+    async with alerts_factory() as session:
+        _seed_fresh_parsing(session, now)
+        session.add_all([
+            AccountVacancy(
+                account_id=1, hh_id="v1", responded=True,
+                response_status="wo_soprovod",
+                response_date=day_start + timedelta(hours=2),
+            ),
+            AccountVacancy(
+                account_id=1, hh_id="v2", responded=True,
+                response_status="success",
+                response_date=day_start + timedelta(hours=2),
+            ),
+        ])
+        await session.commit()
+
+    alerts, metrics = await _collect()
+    assert alerts == []
+    assert metrics["responses_today_success"] == 2
+    assert metrics["responses_today_success_with_letter"] == 1
+    assert metrics["responses_today_wo_soprovod"] == 1
+
+
 async def test_outcome_unknown_rate_ignores_small_sample(alerts_factory):
     from scripts.check_alerts import _collect
 

@@ -20,6 +20,7 @@ from app.config import settings
 from app.db.models import AccountVacancy, Vacancy
 from app.hh_client.base_interfaces import IVacancyRepository
 from app.hh_client.response_status import (
+    NON_ATTEMPT_STATUSES,
     PENDING_STATUS,
     TERMINAL_STATUSES,
     ResponseStatus,
@@ -121,16 +122,19 @@ class VacancyRepository(IVacancyRepository):
 
         # naive UTC — единый формат всех DateTime-колонок
         now_utc = utc_now_naive()
+        # Не-попытки (layout_drift, auth_required, test_required и т.п.)
+        # не должны выглядеть в БД как состоявшийся отклик.
+        is_attempt = status not in NON_ATTEMPT_STATUSES
 
         if existing:
-            existing.responded = True
+            existing.responded = is_attempt
             existing.response_status = status
             existing.response_date = now_utc
         else:
             self.session.add(AccountVacancy(
                 account_id=account_id,
                 hh_id=hh_id,
-                responded=True,
+                responded=is_attempt,
                 response_status=status,
                 response_date=now_utc,
             ))

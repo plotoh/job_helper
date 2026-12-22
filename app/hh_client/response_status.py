@@ -15,6 +15,9 @@ class ResponseStatus(str, Enum):
     OTHER_COUNTRY = "other_country_skipped"
     ARCHIVED = "vacancy_archived"
     AUTH_REQUIRED = "auth_required"
+    # Дрейф вёрстки в пайплайне отклика: не попытка аккаунта, лимит не
+    # списывается, вакансия остаётся в пуле.
+    LAYOUT_DRIFT = "layout_drift"
     FAILED = "failed"
     # Отклик отправлен, но маркер успеха не найден и явной ошибки нет.
     # Вакансия не должна предлагаться повторно, но и успехом это не считается.
@@ -31,6 +34,7 @@ class ResponseStatus(str, Enum):
 # Терминальные статусы: вакансия больше не предлагается этому аккаунту.
 # auth_required сюда не входит: по issue #5 это пауза аккаунта, а вакансия
 # остаётся в пуле (и для этого аккаунта после возобновления, и для других).
+# layout_drift сюда не входит: это не попытка, вакансия возвращается в пул.
 TERMINAL_STATUSES = frozenset({
     ResponseStatus.SUCCESS.value,
     ResponseStatus.WO_SOPROVOD.value,
@@ -47,6 +51,15 @@ TERMINAL_STATUSES = frozenset({
 SUCCESS_STATUSES = frozenset({
     ResponseStatus.SUCCESS.value,
     ResponseStatus.WO_SOPROVOD.value,
+})
+
+# Исходы, которые не являются попыткой аккаунта (GLOSSARY «Попытка отклика»).
+NON_ATTEMPT_STATUSES = frozenset({
+    ResponseStatus.AUTH_REQUIRED.value,
+    ResponseStatus.LAYOUT_DRIFT.value,
+    ResponseStatus.TEST_REQUIRED.value,
+    ResponseStatus.OTHER_COUNTRY.value,
+    ResponseStatus.ARCHIVED.value,
 })
 
 # «В полёте»: отклик начат, но результат ещё не записан.

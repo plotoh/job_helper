@@ -56,7 +56,7 @@ async def test_is_logged_in_returns_false_on_guest_form(mocker):
     assert await service._is_logged_in(page) is False
 
 
-async def test_attach_letter_without_success_marker_is_outcome_unknown(mocker):
+async def test_attach_letter_without_success_marker_is_unconfirmed(mocker):
     service = HHResponseService()
     page = _page_with_button(mocker)
     letter_field = mocker.Mock()
@@ -69,9 +69,16 @@ async def test_attach_letter_without_success_marker_is_outcome_unknown(mocker):
     mocker.patch.object(service, "_find_letter_field", AsyncMock(return_value=letter_field))
     mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
     mocker.patch.object(service, "_has_success_marker", AsyncMock(return_value=False))
+    mocker.patch.object(
+        service, "_has_response_without_letter_marker", AsyncMock(return_value=False)
+    )
+    mocker.patch.object(service, "_is_login_required", AsyncMock(return_value=False))
+    mocker.patch.object(service, "_get_error_code", AsyncMock(return_value=None))
+    mocker.patch.object(service, "_has_error_notification", AsyncMock(return_value=False))
+    mocker.patch.object(service, "_dump_page_debug", AsyncMock())
     mocker.patch("app.hh_client.hh_response.asyncio.sleep", AsyncMock())
 
-    assert await service._attach_cover_letter(page, "Привет") == "outcome_unknown"
+    assert await service._attach_cover_letter(page, "Привет") == "unconfirmed"
 
 
 async def test_attach_letter_with_success_marker_is_success(mocker):
@@ -87,9 +94,74 @@ async def test_attach_letter_with_success_marker_is_success(mocker):
     mocker.patch.object(service, "_find_letter_field", AsyncMock(return_value=letter_field))
     mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
     mocker.patch.object(service, "_has_success_marker", AsyncMock(return_value=True))
+    mocker.patch.object(
+        service, "_has_response_without_letter_marker", AsyncMock(return_value=False)
+    )
     mocker.patch("app.hh_client.hh_response.asyncio.sleep", AsyncMock())
 
     assert await service._attach_cover_letter(page, "Привет") == "success"
+
+
+async def test_attach_letter_click_failure_is_failed_not_wo_soprovod(mocker):
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(service, "_find_attach_button", AsyncMock(return_value=mocker.Mock()))
+    mocker.patch.object(service, "_close_overlays", AsyncMock())
+    mocker.patch.object(service, "_safe_click", AsyncMock(return_value=False))
+    dump = mocker.patch.object(service, "_dump_page_debug", AsyncMock())
+
+    assert await service._attach_cover_letter(page, "Привет") == ResponseStatus.FAILED
+    dump.assert_awaited_once_with(page, "attach_click_failed")
+
+
+async def test_attach_letter_no_field_is_failed_not_wo_soprovod(mocker):
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(service, "_find_attach_button", AsyncMock(return_value=mocker.Mock()))
+    mocker.patch.object(service, "_close_overlays", AsyncMock())
+    mocker.patch.object(service, "_safe_click", AsyncMock(return_value=True))
+    mocker.patch.object(service, "_locate_letter_field", AsyncMock(return_value=None))
+    mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
+    dump = mocker.patch.object(service, "_dump_page_debug", AsyncMock())
+    mocker.patch("app.hh_client.hh_response.asyncio.sleep", AsyncMock())
+
+    assert await service._attach_cover_letter(page, "Привет") == ResponseStatus.FAILED
+    dump.assert_awaited_once_with(page, "attach_no_field")
+
+
+async def test_attach_letter_fill_failure_is_failed(mocker):
+    service = HHResponseService()
+    page = mocker.Mock()
+    letter_field = mocker.Mock()
+    mocker.patch.object(service, "_find_attach_button", AsyncMock(return_value=mocker.Mock()))
+    mocker.patch.object(service, "_close_overlays", AsyncMock())
+    mocker.patch.object(service, "_safe_click", AsyncMock(return_value=True))
+    mocker.patch.object(service, "_locate_letter_field", AsyncMock(return_value=letter_field))
+    mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
+    mocker.patch.object(
+        service, "_fill_letter_field", AsyncMock(side_effect=RuntimeError("fill"))
+    )
+    dump = mocker.patch.object(service, "_dump_page_debug", AsyncMock())
+
+    assert await service._attach_cover_letter(page, "Привет") == ResponseStatus.FAILED
+    dump.assert_awaited_once_with(page, "attach_fill_failed")
+
+
+async def test_attach_letter_submit_click_failure_is_failed(mocker):
+    service = HHResponseService()
+    page = mocker.Mock()
+    letter_field = mocker.Mock()
+    mocker.patch.object(service, "_find_attach_button", AsyncMock(return_value=mocker.Mock()))
+    mocker.patch.object(service, "_close_overlays", AsyncMock())
+    mocker.patch.object(service, "_safe_click", AsyncMock(side_effect=[True, False]))
+    mocker.patch.object(service, "_locate_letter_field", AsyncMock(return_value=letter_field))
+    mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
+    mocker.patch.object(service, "_fill_letter_field", AsyncMock())
+    mocker.patch.object(service, "_find_submit_button", AsyncMock(return_value=mocker.Mock()))
+    dump = mocker.patch.object(service, "_dump_page_debug", AsyncMock())
+
+    assert await service._attach_cover_letter(page, "Привет") == ResponseStatus.FAILED
+    dump.assert_awaited_once_with(page, "attach_submit_click_failed")
 
 
 async def test_unknown_raw_status_is_preserved_in_result(mocker):
@@ -349,6 +421,28 @@ async def test_verify_post_click_outcome_polls_until_marker_appears(
     assert calls["n"] >= 2
 
 
+async def test_verify_post_click_outcome_explicit_without_letter_is_wo_soprovod(
+    mocker, monkeypatch
+):
+    """Явное подтверждение hh.ru без письма после reload → WO_SOPROVOD."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    page.reload = AsyncMock()
+    _patch_empty_verify_checks(service, mocker)
+    mocker.patch.object(
+        service, "_has_success_marker", AsyncMock(return_value=True)
+    )
+    mocker.patch.object(
+        service, "_has_response_without_letter_marker", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(response_states, "VERIFY_OUTCOME_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(response_states, "POLL_INTERVAL_SECONDS", 0.01)
+
+    result = await service._verify_post_click_outcome(page)
+
+    assert result == ResponseStatus.WO_SOPROVOD
+
+
 async def test_verify_and_dump_saves_screenshot_on_unconfirmed(mocker):
     """UNCONFIRMED → дамп и путь скриншота в _last_debug_screenshot."""
     service = HHResponseService()
@@ -402,10 +496,11 @@ async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
     dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
 
     confirmed = await service._verify_and_dump(
-        page, "success_not_verified", confirmed_success=True
+        page, "success_not_verified",
+        preserved_status=ResponseStatus.SUCCESS,
     )
     unconfirmed = await service._verify_and_dump(
-        page, "success_not_verified", confirmed_success=False
+        page, "success_not_verified"
     )
 
     assert confirmed == ResponseStatus.SUCCESS
@@ -413,15 +508,79 @@ async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
     dump.assert_not_awaited()
 
 
+async def test_verify_and_dump_keeps_confirmed_wo_soprovod_over_already(mocker):
+    """Подтверждённый hh.ru wo_soprovod не понижается до ALREADY_RESPONDED."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=ResponseStatus.ALREADY_RESPONDED),
+    )
+    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+
+    result = await service._verify_and_dump(
+        page,
+        "wo_soprovod_not_verified",
+        preserved_status=ResponseStatus.WO_SOPROVOD,
+    )
+
+    assert result == ResponseStatus.WO_SOPROVOD
+    dump.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
-    "attach_status,verified_status,expected,expects_verify",
+    "preserved_status,verified_status,expected",
     [
         (
             ResponseStatus.WO_SOPROVOD,
             ResponseStatus.SUCCESS,
             ResponseStatus.WO_SOPROVOD,
-            False,
         ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.UNCONFIRMED,
+        ),
+    ],
+)
+async def test_verify_and_dump_preserves_outcome_semantics(
+    mocker, preserved_status, verified_status, expected
+):
+    """Reload не превращает wo_soprovod в success, а unconfirmed — в wo_soprovod.
+
+    Подтверждённый reload'ом success может закрыть неопределённость.
+    """
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=verified_status),
+    )
+    dump = mocker.patch.object(
+        debug_dump, "dump_page_debug", AsyncMock(return_value="logs/debug/a.png")
+    )
+
+    result = await service._verify_and_dump(
+        page, "check_after_reload", preserved_status=preserved_status
+    )
+
+    assert result == expected
+    if expected == ResponseStatus.UNCONFIRMED:
+        dump.assert_awaited_once()
+    else:
+        dump.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "attach_status,verified_status,expected,expects_verify",
+    [
         (
             ResponseStatus.FAILED,
             ResponseStatus.SUCCESS,
@@ -444,6 +603,42 @@ async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
             ResponseStatus.SUCCESS,
             ResponseStatus.ALREADY_RESPONDED,
             ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            ResponseStatus.SUCCESS,
+            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.FAILED,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.ALREADY_RESPONDED,
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.FAILED,
+            ResponseStatus.FAILED,
             True,
         ),
         (
@@ -467,7 +662,7 @@ async def test_attach_and_verify_reload_policy(
     expected,
     expects_verify,
 ):
-    """WO_SOPROVOD/провал без reload; SUCCESS/OUTCOME_UNKNOWN — через reload."""
+    """Подтверждённые исходы и неопределённость проверяются reload'ом."""
     service = HHResponseService()
     page = mocker.Mock()
     mocker.patch.object(
@@ -488,13 +683,63 @@ async def test_attach_and_verify_reload_policy(
 
     assert result == expected
     assert verify.await_count == (1 if expects_verify else 0)
-    if verified_status == ResponseStatus.UNCONFIRMED and expects_verify:
+    if expected == ResponseStatus.UNCONFIRMED and expects_verify:
         dump.assert_awaited_once_with(
             page, "unconfirmed_after_attach", screenshot=True
         )
         assert service._last_debug_screenshot == "logs/debug/attach.png"
     else:
         dump.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "wait_method",
+    ["_wait_for_attach_outcome", "_wait_for_submit_outcome"],
+)
+async def test_wait_outcomes_treat_without_letter_marker_as_failure(
+    mocker, monkeypatch, wait_method
+):
+    """Явное подтверждение «без письма» после отправки письма — не success."""
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(service, "_is_test_modal", AsyncMock(return_value=False))
+    mocker.patch.object(
+        service, "_has_response_without_letter_marker", AsyncMock(return_value=True)
+    )
+    mocker.patch.object(service, "_has_success_marker", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "app.hh_client.response_actions.ATTACH_OUTCOME_WAIT_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_actions.SUBMIT_OUTCOME_WAIT_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        "app.hh_client.response_actions.POLL_INTERVAL_SECONDS", 0.01
+    )
+
+    result = await getattr(service, wait_method)(page)
+
+    assert result == ResponseStatus.FAILED
+
+
+def test_without_letter_markers_ignore_pre_send_hints():
+    """Подсказка до отправки не должна выглядеть подтверждением без письма."""
+    import re
+
+    from app.hh_client.selectors.response import (
+        RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS,
+    )
+
+    hint = "Отправить отклик без сопроводительного письма"
+    assert not any(
+        re.search(pattern, hint, re.IGNORECASE)
+        for pattern in RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS
+    )
+    confirmed = "Отклик отправлен без сопроводительного письма"
+    assert any(
+        re.search(pattern, confirmed, re.IGNORECASE)
+        for pattern in RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS
+    )
 
 
 def test_status_from_error_code():

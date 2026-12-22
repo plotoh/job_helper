@@ -419,6 +419,7 @@ class AccountWorker:
             "vacancy_archived": "📦",
             "outcome_unknown": "❔",
             "unconfirmed": "❓",
+            "layout_drift": "🧩",
             "pending": "🔁",
         }.get(status, "❓")
 
@@ -776,7 +777,9 @@ class AccountWorker:
         status_value = response_status.value
         if result.raw_status and result.raw_status != status_value:
             self.log.error(f"❓ неизвестный статус отклика: {result.raw_status!r}")
-        effects = outcome_effects(status_value, raw_status=result.raw_status)
+        effects = outcome_effects(
+            status_value, raw_status=result.raw_status, details=result.details
+        )
 
         new_done = None
         async with AsyncSessionLocal() as s3:
@@ -851,6 +854,17 @@ class AccountWorker:
             # auth_required сразу переводит аккаунт в паузу авторизации:
             # cookies не станут валидными сами, нужна ручная проверка.
             await self._stop_for_auth_review()
+            return
+
+        if status_value == ResponseStatus.LAYOUT_DRIFT.value:
+            self.log.warning(
+                f"🧩 вакансия {v_id}: дрейф вёрстки в отклике — "
+                "попытка аккаунта не засчитана, лимит не списан"
+            )
+            await self._log_response(
+                v_id, v_title, v_url, status_value,
+                effects.error_text or ""
+            )
             return
 
         if status_value == ResponseStatus.UNCONFIRMED.value:

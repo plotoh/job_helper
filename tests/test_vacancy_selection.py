@@ -102,6 +102,33 @@ async def test_auth_required_does_not_block_vacancy_in_pool(session):
         assert result.hh_id == vacancy.hh_id
 
 
+async def test_layout_drift_does_not_block_vacancy_in_pool(session):
+    """layout_drift — не попытка: вакансия остаётся доступной в пуле."""
+    account, vacancy = await _seed(session)
+    other = Account(id=2, tg_username="other", resume_id="res2")
+    session.add(other)
+    await session.commit()
+    await _add_response(session, account, vacancy, "layout_drift", minutes_ago=5)
+
+    for account_id in (account.id, other.id):
+        result = await VacancyRepository(session).get_random_unresponded(
+            account_id, include_junior=True, include_senior=True
+        )
+        assert result is not None
+        assert result.hh_id == vacancy.hh_id
+
+
+async def test_wo_soprovod_blocks_vacancy_as_confirmed_success(session):
+    account, vacancy = await _seed(session)
+    await _add_response(session, account, vacancy, "wo_soprovod", minutes_ago=5)
+
+    result = await VacancyRepository(session).get_random_unresponded(
+        account.id, include_junior=True, include_senior=True
+    )
+
+    assert result is None
+
+
 async def test_unconfirmed_blocks_vacancy_for_all_accounts(session):
     """unconfirmed блокирует вакансию для всех аккаунтов до ручного разбора."""
     account, vacancy = await _seed(session)
