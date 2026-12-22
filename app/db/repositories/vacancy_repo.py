@@ -270,7 +270,7 @@ class VacancyRepository(IVacancyRepository):
         return result.scalar_one()
 
     async def select_and_claim(self, account_id: int, now):
-        """?????? ???? ?????? ? ?????????? ??????? ???????? (issue #9)."""
+        """Единый вход выбора и атомарного захвата вакансии (issue #9)."""
         from app.vacancy_claim import select_and_claim
 
         return await select_and_claim(self.session, account_id=account_id, now=now)
