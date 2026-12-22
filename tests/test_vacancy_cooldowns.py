@@ -67,19 +67,16 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
     assert lease.next_attempt_at == _utc(2026, 1, 5, 10, 0, 0)
 
     # before 72h - blocked globally
-    blocked = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 5, 9, 59, 59))
-    assert blocked is None
-
-    # after 72h - available again (cooldown elapsed)
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
+    async with maker() as s_blocked:
+        blocked = await select_and_claim(s_blocked, account_id=1, now=_utc(2026, 1, 5, 9, 59, 59))
+        assert blocked is None
+
+    # after 72h - available again (cooldown elapsed)
     async with maker() as s2:
-        from app.vacancy_claim import _eligible_vacancy_ids_stmt
-        cands = list((await s2.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=_utc(2026, 1, 5, 10, 0, 1)))).scalars().all())
-        print('DIAG1 cands=', cands)
         allowed = await select_and_claim(s2, account_id=1, now=_utc(2026, 1, 5, 10, 0, 1))
-        print('DIAG1 allowed=', allowed)
         assert allowed is not None
         assert allowed.hh_id == "v1"
 
@@ -114,19 +111,16 @@ async def test_failed_cooldown_24h_and_same_msk_day(session, monkeypatch):
     assert lease.next_attempt_at == _utc(2026, 1, 3, 10, 0, 0)
 
     # same MSK day / before cooldown - blocked
-    blocked = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 20, 59, 59))
-    assert blocked is None
-
-    # after cooldown - allowed for another account (acc1 already terminal for this vacancy)
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
+    async with maker() as s_blocked:
+        blocked = await select_and_claim(s_blocked, account_id=2, now=_utc(2026, 1, 2, 20, 59, 59))
+        assert blocked is None
+
+    # after cooldown - allowed for another account (acc1 already terminal for this vacancy)
     async with maker() as s2:
-        from app.vacancy_claim import _eligible_vacancy_ids_stmt
-        cands = list((await s2.execute(_eligible_vacancy_ids_stmt(account_id=2, now_utc=_utc(2026, 1, 3, 10, 0, 1)))).scalars().all())
-        print('DIAG2 cands=', cands)
         allowed = await select_and_claim(s2, account_id=2, now=_utc(2026, 1, 3, 10, 0, 1))
-        print('DIAG2 allowed=', allowed)
         assert allowed is not None
         assert allowed.hh_id == "v1"
 
@@ -247,17 +241,14 @@ async def test_manual_returned_sets_cooldown_from_decision_and_blocks_same_day(s
     assert lease is not None
     assert lease.next_attempt_at == _utc(2026, 1, 3, 10, 0, 0)
 
-    blocked = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 2, 20, 0, 0))
-    assert blocked is None
     await session.commit()
     from sqlalchemy.ext.asyncio import async_sessionmaker
     maker = async_sessionmaker(session.bind, expire_on_commit=False)
+    async with maker() as s_blocked:
+        blocked = await select_and_claim(s_blocked, account_id=1, now=_utc(2026, 1, 2, 20, 0, 0))
+        assert blocked is None
     async with maker() as s2:
-        from app.vacancy_claim import _eligible_vacancy_ids_stmt
-        cands = list((await s2.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=_utc(2026, 1, 3, 10, 0, 1)))).scalars().all())
-        print('DIAG3 cands=', cands)
         allowed = await select_and_claim(s2, account_id=1, now=_utc(2026, 1, 3, 10, 0, 1))
-        print('DIAG3 allowed=', allowed)
         assert allowed is not None
 
 
