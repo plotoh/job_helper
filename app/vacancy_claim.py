@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, literal_column, not_, or_, select, update
+from sqlalchemy import and_, case, not_, or_, select, update
 from sqlalchemy import select as sa_select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,18 +20,19 @@ from app.db.repositories.account_state_repo import is_auth_pause_state
 from app.hh_client.response_status import PENDING_STATUS, TERMINAL_STATUSES, ResponseStatus
 from app.utils.time_utils import MSK_TZ
 
-_FRESHNESS_SQL = """
-    CASE
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '1 day'  THEN 100
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '2 days' THEN 90
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '3 days' THEN 85
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '4 days' THEN 75
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '5 days' THEN 56
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '6 days' THEN 38
-        WHEN vacancies.created_at >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '7 days' THEN 19
-        ELSE 0
-    END
-"""
+
+def _freshness_expr(now_utc: datetime):
+    # Freshness relative to injected now (not DB CURRENT_TIMESTAMP).
+    return case(
+        (Vacancy.created_at >= (now_utc - timedelta(days=1)), 100),
+        (Vacancy.created_at >= (now_utc - timedelta(days=2)), 90),
+        (Vacancy.created_at >= (now_utc - timedelta(days=3)), 85),
+        (Vacancy.created_at >= (now_utc - timedelta(days=4)), 75),
+        (Vacancy.created_at >= (now_utc - timedelta(days=5)), 56),
+        (Vacancy.created_at >= (now_utc - timedelta(days=6)), 38),
+        (Vacancy.created_at >= (now_utc - timedelta(days=7)), 19),
+        else_=0,
+    )
 
 
 def _today_msk(now_utc: datetime):
@@ -75,7 +76,7 @@ async def _resolve_primary(session: AsyncSession) -> Optional[Account]:
 
 
 def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
-    freshness_expr: Any = literal_column(_FRESHNESS_SQL)
+    freshness_expr: Any = _freshness_expr(now_utc)
     pending_cutoff = now_utc - timedelta(minutes=settings.PENDING_TTL_MINUTES)
 
     responded = (
@@ -147,7 +148,7 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
         .where(not_(lease_manual_review))
         .where(not_(lease_next_attempt_block))
         .where(not_(lease_claim_active))
-        .order_by(freshness_expr.desc(), Vacancy.score.desc(), Vacancy.created_at.desc(), Vacancy.hh_id.asc())
+        .order_by(Vacancy.score.desc(), freshness_expr.desc(), Vacancy.created_at.desc(), Vacancy.hh_id.asc())
     )
     return stmt
 
@@ -216,8 +217,8 @@ async def select_and_claim(session: AsyncSession, account_id: int, now: datetime
             .values(
                 claimed_by_account_id=account_id,
                 claimed_at=now_utc,
-                # #9: no 24h lease/backfill lease_until; #10 will set real claim_lease_until.
-                claim_lease_until=now_utc,
+                # No 24h lease (spec #9). Short claim window prevents double-claim; #10 will own lifecycle.
+                claim_lease_until=now_utc + timedelta(minutes=45),
                 last_attempt_account_id=account_id,
                 last_attempt_at=now_utc,
             )
@@ -231,7 +232,6 @@ async def select_and_claim(session: AsyncSession, account_id: int, now: datetime
             await session.execute(select(Vacancy).where(Vacancy.hh_id == claimed))
         ).scalar_one_or_none()
         if vacancy is None:
-            await session.rollback()
             return None
         await session.commit()
         await session.refresh(vacancy)

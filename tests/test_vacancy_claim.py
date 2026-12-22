@@ -70,18 +70,23 @@ async def test_select_and_claim_sorts_by_score_then_freshness(session, monkeypat
     monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
     await _seed_base(session)
     now = _utc(2026, 1, 2, 10, 0, 0)
-    # lower score
+    # lower score, fresh
     await _add_vacancy(session, "1", score=10, created_at=_utc(2026, 1, 2, 9, 0, 0))
-    # higher score but older
+    # higher score but older (freshness lower relative to injected now)
     await _add_vacancy(session, "2", score=20, created_at=_utc(2025, 12, 25, 9, 0, 0))
-    # same score as 1 but fresher
+    # same score as 1 but fresher by created_at
     await _add_vacancy(session, "3", score=10, created_at=_utc(2026, 1, 2, 9, 30, 0))
     await session.commit()
 
-    got = await select_and_claim(session, account_id=1, now=now)
-    assert got is not None
-    # score 20 wins over 10 despite older freshness
-    assert got.hh_id == "2"
+    got1 = await select_and_claim(session, account_id=1, now=now)
+    assert got1 is not None
+    # score desc wins first (even with older freshness)
+    assert got1.hh_id == "2"
+
+    # Next by score tie: freshness/created_at desc => id 3 before id 1
+    got2 = await select_and_claim(session, account_id=1, now=now)
+    assert got2 is not None
+    assert got2.hh_id == "3"
 
 
 @pytest.mark.pg
@@ -110,16 +115,18 @@ async def test_primary_priority_slice_blocks_secondary(session, monkeypatch):
 @pytest.mark.pg
 @pytest.mark.asyncio
 async def test_select_and_claim_is_atomic(session, monkeypatch):
-    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
-    await _seed_base(session)
-    # primary has only 1 remaining slot, so slice protects only top-1; secondary can take y.
-    st = (await session.execute(select(AccountDailyState).where(AccountDailyState.account_id == 1, AccountDailyState.date == datetime(2026, 1, 2).date()))).scalar_one()
-    st.daily_limit = 1
+    # Primary exists but is unavailable (auth pause) => no slice exclusion, real contention.
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary_paused")
+    session.add(Account(id=10, tg_username="primary_paused", resume_id="r0", is_enabled=True))
+    session.add(Account(id=1, tg_username="a1", resume_id="r1", is_enabled=True))
+    session.add(Account(id=2, tg_username="a2", resume_id="r2", is_enabled=True))
+    session.add(AccountDailyState(account_id=10, date=datetime(2026, 1, 2).date(), daily_limit=10, done_count=0, pauses=[], status="paused", pause_until=None, manual_override=False))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
     await session.flush()
 
     now = _utc(2026, 1, 2, 10, 0, 0)
-    await _add_vacancy(session, "x", score=100, created_at=_utc(2026, 1, 2))
-    await _add_vacancy(session, "y", score=90, created_at=_utc(2026, 1, 2))
+    await _add_vacancy(session, "only", score=100, created_at=_utc(2026, 1, 2))
     await session.commit()
 
     import asyncio
@@ -134,10 +141,10 @@ async def test_select_and_claim_is_atomic(session, monkeypatch):
             return v.hh_id if v else None
 
     r1, r2 = await asyncio.gather(claim(1), claim(2))
-    assert r1 is not None
-    assert r2 is not None
-    assert r1 != r2
-    assert {r1, r2} == {"x", "y"}
+    results = [r for r in (r1, r2) if r is not None]
+    # Same vacancy must not be claimed twice.
+    assert results.count("only") == 1
+    assert len(results) == 1
 
 
 @pytest.mark.pg
