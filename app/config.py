@@ -90,6 +90,8 @@ class Settings(BaseSettings):
     PENDING_TTL_MINUTES: int = 15
     # Сколько раз пробуем отклик, если Playwright упал с исключением.
     MAX_RESPONSE_ATTEMPTS: int = 3
+    # Короткая claim-аренда на время реальной попытки отклика (issue #10).
+    CLAIM_LEASE_MINUTES: int = 45
 
     # Логирование и ретеншен
     LOG_LEVEL: str = "INFO"

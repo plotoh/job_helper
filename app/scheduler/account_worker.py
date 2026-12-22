@@ -47,6 +47,14 @@ from app.utils.settings_utils import (
     get_setting,
 )
 from app.utils.time_utils import msk_now, utc_now_naive
+from app.vacancy_claim import (
+    claim_lease_minutes,
+    claim_specific_vacancy,
+    heartbeat_claim,
+    is_attempt_fact_status,
+    record_attempt,
+    release_claim,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -496,6 +504,24 @@ class AccountWorker:
             await VacancyRepository(s2).mark_responded(
                 self.account_id, v_id, status=retry_status, commit=False
             )
+            try:
+                if is_attempt_fact_status(retry_status):
+                    await record_attempt(
+                        s2,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        now=utc_now_naive(),
+                        commit=False,
+                    )
+                else:
+                    await release_claim(
+                        s2,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        commit=False,
+                    )
+            except Exception:
+                self.log.warning(f"?? ??????? ???????? claim-?????? ??? {v_id}", exc_info=True)
             await s2.commit()
         self.log.warning(
             f"🔁 вакансия {v_id}: попытка {attempts + 1}/{max_attempts}, "
@@ -682,6 +708,34 @@ class AccountWorker:
             watch_pause=False,
         )
 
+    async def _run_claim_heartbeat(self, *, hh_id: str, stop_event: asyncio.Event) -> None:
+        interval = max(30, min(300, claim_lease_minutes() * 60 // 3))
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+            try:
+                async with AsyncSessionLocal() as session:
+                    renewed = await heartbeat_claim(
+                        session,
+                        hh_id=hh_id,
+                        account_id=self.account_id,
+                        now=utc_now_naive(),
+                        commit=True,
+                    )
+                if not renewed:
+                    self.log.warning(f"Claim heartbeat: аренда {hh_id} не продлена (истекла/чужая)")
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.log.warning(f"Claim heartbeat failed for {hh_id}", exc_info=True)
+
+
     async def _do_response(self, daily_limit: int, today):
         """
         Отклик на одну вакансию.
@@ -712,6 +766,16 @@ class AccountWorker:
                 v_url = vacancy.url
                 v_title = vacancy.title
                 # mark_responded — ВНУТРИ сессии
+                try:
+                    await claim_specific_vacancy(
+                        s1,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        now=utc_now_naive(),
+                        commit=False,
+                    )
+                except Exception:
+                    self.log.warning(f"Не удалось выставить claim-аренду для {v_id}", exc_info=True)
                 await vacancy_repo.mark_responded(
                     self.account_id, v_id, status="pending", commit=True
                 )
@@ -744,6 +808,10 @@ class AccountWorker:
         context = {"vacancy_name": v_title, "tg_username": tg}
         message = generate_message(self.template, context)
 
+        heartbeat_stop = asyncio.Event()
+        heartbeat_task = asyncio.create_task(
+            self._run_claim_heartbeat(hh_id=v_id, stop_event=heartbeat_stop)
+        )
         try:
             result = await self.response_service.respond_to_vacancy(
                 v_url, self.resume_id, message, self.context
@@ -755,6 +823,13 @@ class AccountWorker:
                 error_type=ResponseErrorType.EXCEPTION.value, details=str(e)
             )
             return
+        finally:
+            heartbeat_stop.set()
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
 
         if result.transient:
             error_type = result.error_type or ResponseErrorType.EXCEPTION.value
@@ -792,6 +867,24 @@ class AccountWorker:
             vacancy_repo = VacancyRepository(s3)
             error_repo = ResponseErrorRepository(s3)
             state_repo = AccountStateRepository(s3)
+            try:
+                if is_attempt_fact_status(status_value):
+                    await record_attempt(
+                        s3,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        now=utc_now_naive(),
+                        commit=False,
+                    )
+                else:
+                    await release_claim(
+                        s3,
+                        hh_id=v_id,
+                        account_id=self.account_id,
+                        commit=False,
+                    )
+            except Exception:
+                self.log.warning(f"?? ??????? ???????? claim-?????? ??? {v_id}", exc_info=True)
 
             if effects.increment_used:
                 await vacancy_repo.increment_used_count(v_id, commit=False)

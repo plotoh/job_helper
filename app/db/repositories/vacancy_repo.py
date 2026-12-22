@@ -224,6 +224,17 @@ class VacancyRepository(IVacancyRepository):
             .exists()
         )
 
+        # Активная claim-аренда другого/этого воркера блокирует выбор (issue #10).
+        from app.db.models import VacancyLease
+
+        lease_claim_active = (
+            sa_select(VacancyLease.hh_id)
+            .where(VacancyLease.hh_id == Vacancy.hh_id)
+            .where(VacancyLease.claim_lease_until.is_not(None))
+            .where(VacancyLease.claim_lease_until > utc_now_naive())
+            .exists()
+        )
+
         stmt = (
             sa_select(Vacancy)
             .where(Vacancy.is_actual == True)  # noqa: E712
@@ -232,6 +243,7 @@ class VacancyRepository(IVacancyRepository):
             .where(not_(already_responded))
             .where(not_(unconfirmed_anywhere))
             .where(not_(cooldown_active))
+            .where(not_(lease_claim_active))
         )
 
         if skip_test_required_by_others:
