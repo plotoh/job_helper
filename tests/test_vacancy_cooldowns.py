@@ -130,7 +130,7 @@ async def test_failed_cooldown_24h_and_same_msk_day(session, monkeypatch):
 
 @pytest.mark.pg
 @pytest.mark.asyncio
-async def test_failure_cooldown_uses_end_of_msk_day_when_24h_is_earlier(session, monkeypatch):
+async def test_failure_cooldown_uses_24h_when_later_than_end_of_msk_day(session, monkeypatch):
     monkeypatch.setattr("app.vacancy_claim.settings.ACCOUNT_VACANCY_COOLDOWN_HOURS", 24)
     await _seed(session)
     await _vac(session, "v1")
@@ -281,8 +281,64 @@ async def test_one_account_one_attempt_and_unconfirmed_blocks_all(session, monke
     await session.commit()
     session.expire_all()
     blocked1 = await select_and_claim(session, account_id=1, now=_utc(2026,1,2,12,0,0))
-    # v2 may be claimed by previous call; v3 is unconfirmed-blocked; v1 already attempted by acc1
-    # account2 can still be blocked from v3 by unconfirmed; v1 has no AV for account2 but may be cooldown-blocked only if cooldown set
-    assert blocked1 is None or blocked1.hh_id not in {"v3"}
     blocked2 = await select_and_claim(session, account_id=2, now=_utc(2026,1,2,12,0,0))
+    assert blocked1 is None or blocked1.hh_id != "v3"
     assert blocked2 is None or blocked2.hh_id != "v3"
+    # v3 specifically must remain unselectable while unconfirmed
+    from app.vacancy_claim import _eligible_vacancy_ids_stmt
+    c1 = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=_utc(2026,1,2,12,0,0)))).scalars().all())
+    c2 = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=2, now_utc=_utc(2026,1,2,12,0,0)))).scalars().all())
+    assert "v3" not in c1
+    assert "v3" not in c2
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_already_responded_sets_failure_cooldown_and_blocks_same_day(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.MAX_USES_PER_VACANCY", 3)
+    monkeypatch.setattr("app.vacancy_claim.settings.ACCOUNT_VACANCY_COOLDOWN_HOURS", 24)
+    await _seed(session)
+    await _vac(session, "v1")
+    await session.commit()
+    session.expire_all()
+
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await record_attempt(session, hh_id="v1", account_id=1, now=now, commit=False)
+    await apply_failure_cooldown(session, hh_id="v1", now=now, commit=True)
+    session.expire_all()
+
+    blocked = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 20, 59, 59))
+    assert blocked is None
+
+    session.add(AccountDailyState(account_id=2, date=date(2026, 1, 3), done_count=0, daily_limit=100, pauses=[], status="active"))
+    await session.commit()
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+    maker = async_sessionmaker(session.bind, expire_on_commit=False)
+    async with maker() as s2:
+        allowed = await select_and_claim(s2, account_id=2, now=_utc(2026, 1, 3, 10, 0, 1))
+        assert allowed is not None
+        assert allowed.hh_id == "v1"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_manual_review_flag_blocks_selection_for_all_accounts(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.MAX_USES_PER_VACANCY", 3)
+    await _seed(session)
+    await _vac(session, "v1")
+    await session.commit()
+    session.expire_all()
+
+    lease = await session.get(VacancyLease, "v1")
+    assert lease is not None
+    lease.manual_review = True
+    lease.manual_review_reason = "unconfirmed"
+    await session.commit()
+    session.expire_all()
+
+    from app.vacancy_claim import _eligible_vacancy_ids_stmt
+    c1 = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=_utc(2026,1,2,12,0,0)))).scalars().all())
+    c2 = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=2, now_utc=_utc(2026,1,2,12,0,0)))).scalars().all())
+    assert "v1" not in c1
+    assert "v1" not in c2

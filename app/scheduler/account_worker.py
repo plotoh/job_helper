@@ -910,7 +910,7 @@ class AccountWorker:
                     )
                 )
                 av = av_res.scalar_one_or_none()
-                if av is not None and hasattr(av, "cooldown_until") and not asyncio.iscoroutine(av):
+                if isinstance(av, AccountVacancy):
                     av.cooldown_until = failure_cooldown_until(now_utc)
             if effects.error_type is not None:
                 err_row = await error_repo.add(

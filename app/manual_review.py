@@ -11,7 +11,12 @@ from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 from app.utils.time_utils import MSK_TZ, utc_now_naive
-from app.vacancy_claim import apply_confirmed_success, apply_failure_cooldown
+from app.vacancy_claim import (
+    apply_confirmed_success,
+    apply_failure_cooldown,
+    failure_cooldown_until,
+    success_followup_cooldown_until,
+)
 
 UNCONFIRMED_ARTIFACT_RETENTION_DAYS = 7
 
@@ -38,12 +43,13 @@ def _msk_day_end_utc_naive(moment_utc_naive: datetime) -> datetime:
 
 
 def _cooldown_for_return(now_utc: datetime) -> datetime:
-    # 24 часа и запрет того же календарного дня МСК от момента решения.
-    return max(now_utc + timedelta(hours=24), _msk_day_end_utc_naive(now_utc))
+    # 24h + same MSK calendar-day ban from decision moment (issue #11).
+    return failure_cooldown_until(now_utc)
 
 
 def _cooldown_for_sent(now_utc: datetime) -> datetime:
-    return now_utc + timedelta(hours=72)
+    # Confirmed manual success: 72h global follow-up cooldown (issue #11).
+    return success_followup_cooldown_until(now_utc)
 
 
 async def _get_av(session: AsyncSession, account_id: int, hh_id: str) -> Optional[AccountVacancy]:
@@ -70,8 +76,8 @@ async def apply_manual_sent(
     if av is None:
         return ManualReviewResult(False, "account_vacancy record not found", error_id)
 
-    # Подтверждённый успех: не возвращаем дневной лимит, но учитываем used_count.
-    # ?????????????? ?????: source-of-truth ? vacancy_lease + legacy mirror used_count (issue #11).
+    # Manual confirmation: count as confirmed success (source-of-truth in vacancy_lease)
+    # and sync Vacancy.used_count legacy mirror in the same transaction (issue #11).
     applied = await apply_confirmed_success(session, hh_id=err.vacancy_id, now=now_utc, commit=False)
     if not applied:
         await VacancyRepository(session).increment_used_count(err.vacancy_id, commit=False)
