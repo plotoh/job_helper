@@ -167,11 +167,10 @@ async def test_select_and_claim_respects_auth_pause_daily_limit_and_repeat(sessi
     got = await select_and_claim(session, account_id=1, now=now)
     assert got is None
 
-    # restore and mark one vacancy as already attempted by account 2
+    # restore and mark one vacancy as already attempted by primary (repeat attempt prohibited)
     st.done_count = 0
+    session.add(AccountVacancy(account_id=1, hh_id="r1", responded=True, response_status="failed", response_date=_utc(2026,1,2)))
     await session.commit()
-    session.add(AccountVacancy(account_id=2, hh_id="r1", responded=True, response_status="failed", response_date=_utc(2026,1,2)))
-    await session.commit()
-    got = await select_and_claim(session, account_id=2, now=now)
+    got = await select_and_claim(session, account_id=1, now=now)
     assert got is not None
     assert got.hh_id == "r2"
