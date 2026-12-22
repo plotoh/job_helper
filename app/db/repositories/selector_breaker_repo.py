@@ -9,14 +9,24 @@ from app.config import settings
 from app.db.models import SelectorBreaker
 from app.utils.time_utils import utc_now_naive
 
+# Счётчик подряд идущих дрейфов в рамках процесса.
+# Open-состояние хранится в БД и переживает рестарт; счётчик после
+# рестарта начинается заново (безопасно: можно лишь позже сработать).
+_CONSECUTIVE_DRIFTS: dict[tuple[str, str], int] = {}
+
+
+def clear_consecutive_drifts(subsystem: Optional[str] = None) -> None:
+    """Сбросить накопленные подряд дрейфы (после успеха/ручного сброса)."""
+    if subsystem is None:
+        _CONSECUTIVE_DRIFTS.clear()
+        return
+    for key in [k for k in _CONSECUTIVE_DRIFTS if k[0] == subsystem]:
+        _CONSECUTIVE_DRIFTS.pop(key, None)
+
 
 class SelectorBreakerRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
-        # Счётчик подряд идущих дрейфов в рамках процесса.
-        # Open-состояние хранится в БД и переживает рестарт; счётчик после
-        # рестарта начинается заново (безопасно: можно лишь позже сработать).
-        self._consecutive: dict[tuple[str, str], int] = {}
 
     async def list_open(self, subsystem: Optional[str] = None) -> list[SelectorBreaker]:
         stmt: Select[tuple[SelectorBreaker]] = select(SelectorBreaker).where(
@@ -50,7 +60,7 @@ class SelectorBreakerRepository:
 
     async def record_success(self, subsystem: str, selector: str) -> None:
         """Успешный проход по критическому селектору сбрасывает серию дрейфов."""
-        self._consecutive.pop((subsystem, selector), None)
+        _CONSECUTIVE_DRIFTS.pop((subsystem, selector), None)
 
     async def record_drift(
         self,
@@ -70,8 +80,8 @@ class SelectorBreakerRepository:
             return None
 
         key = (subsystem, selector)
-        self._consecutive[key] = self._consecutive.get(key, 0) + 1
-        count = self._consecutive[key]
+        _CONSECUTIVE_DRIFTS[key] = _CONSECUTIVE_DRIFTS.get(key, 0) + 1
+        count = _CONSECUTIVE_DRIFTS[key]
         limit = threshold or settings.SELECTOR_DRIFT_BREAKER_THRESHOLD
         should_open = immediate or count >= limit
         if not should_open:
@@ -98,7 +108,7 @@ class SelectorBreakerRepository:
                 raise
         else:
             await self.session.flush()
-        self._consecutive.pop(key, None)
+        _CONSECUTIVE_DRIFTS.pop(key, None)
         return row
 
     async def reset(
@@ -145,4 +155,6 @@ class SelectorBreakerRepository:
             changed.append(row)
         if changed:
             await self.session.commit()
+            for row in changed:
+                clear_consecutive_drifts(row.subsystem)
         return changed

@@ -399,6 +399,9 @@ class ParsingScheduler:
                 logger.info(f"Принудительно: страница {page} сохранено {saved_this_page} вакансий")
 
             self._reset_block_cooldown()
+            from app.db.repositories.selector_breaker_repo import clear_consecutive_drifts
+
+            clear_consecutive_drifts("parsing")
             logger.info(f"✅ Принудительный парсинг завершён, сохранено {total_saved} вакансий")
         except LayoutDriftError as e:
             logger.error(
@@ -620,6 +623,9 @@ class ParsingScheduler:
             # Обновляем лог
             await self._mark_parsing_success(log_id, total_saved)
             self._reset_block_cooldown()
+            from app.db.repositories.selector_breaker_repo import clear_consecutive_drifts
+
+            clear_consecutive_drifts("parsing")
             logger.info(f"Window {window_idx} completed. Total saved: {total_saved}")
 
         except LayoutDriftError as e:

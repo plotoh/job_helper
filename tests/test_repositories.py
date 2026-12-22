@@ -281,8 +281,12 @@ async def test_vacancy_repo_get_random_unresponded(session: AsyncSession, test_a
     assert result.hh_id == "test123"
 
 async def test_selector_breaker_threshold_and_reset(session: AsyncSession):
-    from app.db.repositories.selector_breaker_repo import SelectorBreakerRepository
+    from app.db.repositories.selector_breaker_repo import (
+        _CONSECUTIVE_DRIFTS,
+        SelectorBreakerRepository,
+    )
 
+    _CONSECUTIVE_DRIFTS.clear()
     repo = SelectorBreakerRepository(session)
     assert await repo.is_open("parsing") is False
 
@@ -323,8 +327,12 @@ async def test_selector_breaker_threshold_and_reset(session: AsyncSession):
 
 
 async def test_selector_breaker_immediate_and_separate_subsystems(session: AsyncSession):
-    from app.db.repositories.selector_breaker_repo import SelectorBreakerRepository
+    from app.db.repositories.selector_breaker_repo import (
+        _CONSECUTIVE_DRIFTS,
+        SelectorBreakerRepository,
+    )
 
+    _CONSECUTIVE_DRIFTS.clear()
     repo = SelectorBreakerRepository(session)
     opened = await repo.record_drift(
         "response", "respond_button", "all failed", immediate=True, threshold=3
@@ -333,3 +341,23 @@ async def test_selector_breaker_immediate_and_separate_subsystems(session: Async
     assert opened.status == "open"
     assert await repo.is_open("response") is True
     assert await repo.is_open("parsing") is False
+
+
+async def test_selector_breaker_threshold_accumulates_across_repo_instances(session: AsyncSession):
+    from app.db.repositories.selector_breaker_repo import (
+        _CONSECUTIVE_DRIFTS,
+        SelectorBreakerRepository,
+    )
+
+    _CONSECUTIVE_DRIFTS.clear()
+    for i in range(2):
+        opened = await SelectorBreakerRepository(session).record_drift(
+            "parsing", "list.cards", f"drift-{i}", threshold=3
+        )
+        assert opened is None
+
+    opened = await SelectorBreakerRepository(session).record_drift(
+        "parsing", "list.cards", "drift-2", threshold=3
+    )
+    assert opened is not None
+    assert opened.status == "open"
