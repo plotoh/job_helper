@@ -96,6 +96,10 @@ class VacancyRepository(IVacancyRepository):
             async with self.session.begin_nested():
                 self.session.add(new_vac)
                 await self.session.flush()
+                # Issue #9: every vacancy gets a lease row (unassigned by default).
+                from app.db.models import VacancyLease
+                self.session.add(VacancyLease(hh_id=vacancy["id"], allocation_bucket="unassigned"))
+                await self.session.flush()
         except IntegrityError:
             logger.debug(f"Vacancy {vacancy['id']} already exists (race)")
             return False
@@ -264,6 +268,12 @@ class VacancyRepository(IVacancyRepository):
         if commit:
             await self.session.commit()
         return result.scalar_one()
+
+    async def select_and_claim(self, account_id: int, now):
+        """?????? ???? ?????? ? ?????????? ??????? ???????? (issue #9)."""
+        from app.vacancy_claim import select_and_claim
+
+        return await select_and_claim(self.session, account_id=account_id, now=now)
 
     async def deactivate_old_vacancies(self, days: int) -> None:
         # naive UTC — совпадает с форматом created_at

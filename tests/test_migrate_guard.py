@@ -92,4 +92,4 @@ def test_managed_indexes_match_0003_revision():
 
 def test_single_head_revision():
     heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
-    assert heads == ["0009_unconfirmed_manual_review"]
+    assert heads == ["0010_vacancy_lease"]

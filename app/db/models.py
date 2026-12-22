@@ -242,6 +242,42 @@ class SelectorBreaker(Base):
     )
 
 
+class VacancyLease(Base):
+    """??????????? ?????? ???????? ????? ?????????? (issue #9)."""
+
+    __tablename__ = "vacancy_lease"
+
+    hh_id = Column(String, ForeignKey("vacancies.hh_id"), primary_key=True)
+    allocation_bucket = Column(
+        String(16), nullable=False, default="unassigned", server_default=text("'unassigned'")
+    )
+    bucket_date_msk = Column(Date, nullable=True)
+    reserved_until = Column(DateTime, nullable=True)
+    claimed_by_account_id = Column(BigInteger, ForeignKey("accounts.id"), nullable=True)
+    claimed_at = Column(DateTime, nullable=True)
+    claim_lease_until = Column(DateTime, nullable=True)
+    next_attempt_at = Column(DateTime, nullable=True)
+    attempt_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    confirmed_success_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    last_attempt_at = Column(DateTime, nullable=True)
+    last_attempt_account_id = Column(BigInteger, ForeignKey("accounts.id"), nullable=True)
+    manual_review = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    manual_review_reason = Column(Text, nullable=True)
+    manual_review_decided_at = Column(DateTime, nullable=True)
+    manual_review_decided_by = Column(String(255), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("attempt_count >= 0", name="ck_vacancy_lease_attempt_count_non_negative"),
+        CheckConstraint(
+            "confirmed_success_count >= 0",
+            name="ck_vacancy_lease_confirmed_success_count_non_negative",
+        ),
+        Index("ix_vacancy_lease_bucket", "allocation_bucket", "bucket_date_msk"),
+        Index("ix_vacancy_lease_claimed_by", "claimed_by_account_id", "claim_lease_until"),
+        Index("ix_vacancy_lease_next_attempt_at", "next_attempt_at"),
+    )
+
+
 class Setting(Base):
     __tablename__ = 'settings'
     key = Column(String, primary_key=True)
