@@ -526,7 +526,9 @@ async def test_response_service_statuses(
     [
         ("success", ResponseStatus.SUCCESS),
         ("success_without_letter", ResponseStatus.WO_SOPROVOD),
-        ("letter_field", ResponseStatus.SUCCESS),
+        # Кнопка «Приложить письмо» означает уже отправленный отклик,
+        # но не подтверждает успех с письмом.
+        ("letter_field", ResponseStatus.ALREADY_RESPONDED),
         ("already_responded", ResponseStatus.ALREADY_RESPONDED),
         ("test_modal", ResponseStatus.TEST_REQUIRED),
         ("guest", ResponseStatus.AUTH_REQUIRED),
