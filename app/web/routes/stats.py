@@ -13,8 +13,8 @@ from app.db import stats as db_stats
 from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import is_auth_pause_state
-from app.hh_client.error_types import ResponseErrorType
 from app.db.repositories.selector_breaker_repo import SelectorBreakerRepository
+from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
 from app.web.deps import get_session
