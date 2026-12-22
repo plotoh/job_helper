@@ -205,6 +205,36 @@ class SearchFilter(Base):
         return f"<SearchFilter(id={self.id}, name={self.name!r}, active={self.is_active})>"
 
 
+class SelectorBreaker(Base):
+    """Предохранитель дрейфа селектора (парсинг/отклик)."""
+
+    __tablename__ = "selector_breaker"
+
+    id = Column(Integer, primary_key=True)
+    subsystem = Column(String(32), nullable=False)  # parsing | response
+    selector = Column(String(255), nullable=False)
+    status = Column(String(16), nullable=False)  # open | closed
+    reason = Column(Text, nullable=False)
+    triggered_at = Column(DateTime, nullable=False, server_default=utcnow())
+    reset_at = Column(DateTime, nullable=True)
+    reset_by = Column(String(255), nullable=True)
+    reset_note = Column(Text, nullable=True)
+    # Счётчик подряд идущих дрейфов для порога; состояние в БД переживает рестарт.
+    drift_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+
+    __table_args__ = (
+        Index(
+            "uq_selector_breaker_open_subsystem_selector",
+            "subsystem",
+            "selector",
+            unique=True,
+            postgresql_where=text("status = 'open'"),
+            sqlite_where=text("status = 'open'"),
+        ),
+        Index("ix_selector_breaker_subsystem_status", "subsystem", "status"),
+    )
+
+
 class Setting(Base):
     __tablename__ = 'settings'
     key = Column(String, primary_key=True)

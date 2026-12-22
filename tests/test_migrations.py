@@ -84,5 +84,12 @@ def test_0007_migrates_auth_to_auth_required(monkeypatch):
 
 def test_baseline_covers_all_tables():
     source = BASELINE.read_text(encoding="utf-8")
+    later_sources = "".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(Path("migrations/versions").glob("*.py"))
+        if path.name != BASELINE.name
+    )
     for table in Base.metadata.tables:
-        assert f'"{table}"' in source, f"baseline не создаёт таблицу {table}"
+        assert f'"{table}"' in source or f'"{table}"' in later_sources, (
+            f"ни baseline, ни миграции не создают таблицу {table}"
+        )

@@ -273,3 +273,34 @@ async def response_layout_drift_since(
     return await errors_since(
         session, since, error_type=LAYOUT_DRIFT_ERROR_TYPE
     )
+
+
+async def open_selector_breakers(session: AsyncSession) -> list[dict[str, object]]:
+    """Открытые предохранители дрейфа (для UI/метрик/алерта)."""
+    from app.db.models import SelectorBreaker
+
+    rows = (
+        await session.execute(
+            select(
+                SelectorBreaker.id,
+                SelectorBreaker.subsystem,
+                SelectorBreaker.selector,
+                SelectorBreaker.reason,
+                SelectorBreaker.triggered_at,
+                SelectorBreaker.drift_count,
+            )
+            .where(SelectorBreaker.status == "open")
+            .order_by(SelectorBreaker.triggered_at.desc(), SelectorBreaker.id.desc())
+        )
+    ).all()
+    return [
+        {
+            "id": int(row.id),
+            "subsystem": row.subsystem,
+            "selector": row.selector,
+            "reason": row.reason,
+            "triggered_at": row.triggered_at,
+            "drift_count": int(row.drift_count or 0),
+        }
+        for row in rows
+    ]

@@ -946,3 +946,15 @@ docker compose start worker
 Тесты с маркером `pg` требуют PostgreSQL и запускаются при заданном
 `HH_TEST_PG_URL`. Подробнее о миграциях и деплое — [DEPLOY.md](DEPLOY.md),
 о логах, метриках и алертах — [OPS.md](OPS.md).
+
+
+### Сброс предохранителя дрейфа (selector_breaker)
+
+Если открыт предохранитель дрейфа (`selector_breaker_open`), парсинг/отклики соответствующей подсистемы останавливаются до ручного сброса.
+
+```bash
+python -m scripts.reset_selector_breaker --subsystem parsing --all --note "селекторы проверены" --confirm YES
+python -m scripts.reset_selector_breaker --subsystem response --selector respond_button --note "селекторы проверены" --confirm YES
+```
+
+Сброс также доступен из веб-UI (чекбокс подтверждения + причина). Оба способа пишут аудит (`reset_at/reset_by/reset_note`).

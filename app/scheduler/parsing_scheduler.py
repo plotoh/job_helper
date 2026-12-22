@@ -18,6 +18,7 @@ from app.db import (
     VacancyRepository,
 )
 from app.db.repositories.search_filter_repo import SearchFilterRepository
+from app.db.repositories.selector_breaker_repo import SelectorBreakerRepository
 from app.hh_client.detail_parser import HHVacancyDetailParser
 from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.layout_drift import LayoutDriftError
@@ -85,6 +86,32 @@ class ParsingScheduler:
     def _reset_block_cooldown(self) -> None:
         self._block_streak = 0
         self._block_cooldown_until = None
+
+    async def _parsing_breaker_open(self) -> bool:
+        async with AsyncSessionLocal() as session:
+            return await SelectorBreakerRepository(session).is_open("parsing")
+
+    async def _record_parsing_drift_breaker(
+        self,
+        *,
+        selector: str,
+        reason: str,
+        immediate: bool = False,
+    ) -> None:
+        async with AsyncSessionLocal() as session:
+            repo = SelectorBreakerRepository(session)
+            opened = await repo.record_drift(
+                "parsing",
+                selector,
+                reason,
+                immediate=immediate,
+            )
+            if opened:
+                logger.error(
+                    "🚨 Предохранитель парсинга открыт: selector=%s reason=%s",
+                    selector,
+                    reason,
+                )
 
     async def _get_active_search_url(self) -> str:
         """URL активного фильтра, иначе из .env."""
@@ -262,6 +289,12 @@ class ParsingScheduler:
                 for e in errors
             ])
             await session.commit()
+        for e in errors:
+            await self._record_parsing_drift_breaker(
+                selector=e.selector or "unknown",
+                reason=f"layout_drift: {e}",
+                immediate=False,
+            )
 
     def _log_missing_optional_fields_summary(self, scope: str) -> None:
         counts = getattr(self.detail_parser, "missing_field_counts", None)
@@ -327,6 +360,9 @@ class ParsingScheduler:
                 self._block_cooldown_until,
             )
             return
+        if await self._parsing_breaker_open():
+            logger.error("⛔ Принудительный парсинг пропущен: открыт предохранитель парсинга")
+            return
         started_at = utc_now_naive()
         total_saved = 0
         try:
@@ -363,6 +399,9 @@ class ParsingScheduler:
                 logger.info(f"Принудительно: страница {page} сохранено {saved_this_page} вакансий")
 
             self._reset_block_cooldown()
+            from app.db.repositories.selector_breaker_repo import clear_consecutive_drifts
+
+            clear_consecutive_drifts("parsing")
             logger.info(f"✅ Принудительный парсинг завершён, сохранено {total_saved} вакансий")
         except LayoutDriftError as e:
             logger.error(
@@ -379,6 +418,11 @@ class ParsingScheduler:
                 selector=e.selector,
                 vacancies_found=total_saved,
             )
+            await self._record_parsing_drift_breaker(
+                selector=e.selector or "unknown",
+                reason=f"layout_drift: {e}",
+                immediate=True,
+            )
         except ParsingBlockedError as e:
             logger.error(f"⛔ Принудительный парсинг остановлен: {e}")
             self._enter_block_cooldown(e.kind)
@@ -391,6 +435,18 @@ class ParsingScheduler:
             )
         except Exception as e:
             logger.exception(f"Ошибка при принудительном парсинге: {e}")
+            await self._record_parsing_failure(
+                window_index=None,
+                started_at=started_at,
+                error=str(e),
+                error_type="exception",
+                vacancies_found=total_saved,
+            )
+            await self._record_parsing_drift_breaker(
+                selector="vacancy_page_all_failed",
+                reason=f"all_vacancies_failed: {e}",
+                immediate=True,
+            )
         finally:
             self._log_missing_optional_fields_summary("Force parse")
 
@@ -469,6 +525,12 @@ class ParsingScheduler:
             logger.info(
                 "Парсинг окна %s пропущен: cooldown после captcha/429 до %s UTC",
                 window_idx, self._block_cooldown_until,
+            )
+            return
+        if await self._parsing_breaker_open():
+            logger.error(
+                "⛔ Парсинг окна %s пропущен: открыт предохранитель парсинга",
+                window_idx,
             )
             return
         logger.info(f"Starting parsing for window {window_idx}")
@@ -561,6 +623,9 @@ class ParsingScheduler:
             # Обновляем лог
             await self._mark_parsing_success(log_id, total_saved)
             self._reset_block_cooldown()
+            from app.db.repositories.selector_breaker_repo import clear_consecutive_drifts
+
+            clear_consecutive_drifts("parsing")
             logger.info(f"Window {window_idx} completed. Total saved: {total_saved}")
 
         except LayoutDriftError as e:
@@ -576,6 +641,11 @@ class ParsingScheduler:
                 error_type=e.error_type,
                 selector=e.selector,
                 vacancies_found=total_saved,
+            )
+            await self._record_parsing_drift_breaker(
+                selector=e.selector or "unknown",
+                reason=f"layout_drift: {e}",
+                immediate=True,
             )
 
         except ParsingBlockedError as e:
@@ -595,6 +665,11 @@ class ParsingScheduler:
                 error=str(e),
                 error_type=ResponseErrorType.EXCEPTION.value,
                 vacancies_found=total_saved,
+            )
+            await self._record_parsing_drift_breaker(
+                selector="vacancy_page_all_failed",
+                reason=f"all_vacancies_failed: {e}",
+                immediate=True,
             )
         finally:
             self._log_missing_optional_fields_summary(f"Window {window_idx}")

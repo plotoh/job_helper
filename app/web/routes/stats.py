@@ -3,8 +3,9 @@
 from datetime import timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +13,7 @@ from app.db import stats as db_stats
 from app.db.models import AccountVacancy, Vacancy
 from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import is_auth_pause_state
+from app.db.repositories.selector_breaker_repo import SelectorBreakerRepository
 from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.response_status import ResponseStatus
 from app.utils.time_utils import msk_day_start_utc_naive, msk_now, to_msk, utc_now_naive
@@ -45,6 +47,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
     response_layout_drift_today = await db_stats.response_layout_drift_since(
         session, start_of_day
     )
+    selector_breakers_open = await db_stats.open_selector_breakers(session)
 
     states, response_counts, error_counts = await db_stats.accounts_daily_breakdown(
         session, today, start_of_day
@@ -97,6 +100,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         "errors_today": errors_today_total,
         "parsing_layout_drift_today": parsing_layout_drift_today,
         "response_layout_drift_today": response_layout_drift_today,
+        "selector_breaker_open": selector_breakers_open,
         "accounts": accounts_data,
     }
 
@@ -170,6 +174,7 @@ async def metrics(session: AsyncSession = Depends(get_session)):
     response_layout_drift_today = await db_stats.response_layout_drift_since(
         session, start_of_day
     )
+    selector_breakers_open = await db_stats.open_selector_breakers(session)
 
     lines = [
         "# HELP hhparser_accounts_total Количество аккаунтов",
@@ -202,6 +207,8 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         f"hhparser_parsing_layout_drift_today {parsing_layout_drift_today}",
         "# TYPE hhparser_response_layout_drift_today gauge",
         f"hhparser_response_layout_drift_today {response_layout_drift_today}",
+        "# TYPE hhparser_selector_breaker_open gauge",
+        f"hhparser_selector_breaker_open {len(selector_breakers_open)}",
         "# TYPE hhparser_parsing_failures_today gauge",
         *[
             "hhparser_parsing_failures_today{"
@@ -212,3 +219,46 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         ],
     ]
     return PlainTextResponse("\n".join(lines) + "\n")
+
+
+class BreakerResetRequest(BaseModel):
+    subsystem: str
+    selector: str | None = None
+    note: str
+    confirm: bool = False
+    reset_by: str = "web-ui"
+
+
+@router.post("/api/selector-breaker/reset")
+async def reset_selector_breaker(
+    payload: BreakerResetRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Требуется подтверждение сброса")
+    if payload.subsystem not in {"parsing", "response"}:
+        raise HTTPException(status_code=400, detail="Неизвестная подсистема")
+    note = (payload.note or "").strip()
+    if not note:
+        raise HTTPException(status_code=400, detail="Укажите причину/комментарий сброса")
+    repo = SelectorBreakerRepository(session)
+    rows = await repo.reset_open(
+        subsystem=payload.subsystem,
+        selector=payload.selector or None,
+        reset_by=payload.reset_by or "web-ui",
+        reset_note=note,
+    )
+    return {
+        "status": "ok",
+        "reset_count": len(rows),
+        "items": [
+            {
+                "id": row.id,
+                "subsystem": row.subsystem,
+                "selector": row.selector,
+                "reset_by": row.reset_by,
+                "reset_note": row.reset_note,
+            }
+            for row in rows
+        ],
+    }

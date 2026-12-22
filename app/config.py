@@ -78,6 +78,8 @@ class Settings(BaseSettings):
     # Cooldown парсинга после captcha/HTTP 429: экспоненциально от base до max.
     PARSING_BLOCK_BASE_COOLDOWN_SECONDS: int = 900
     PARSING_BLOCK_MAX_COOLDOWN_SECONDS: int = 4 * 3600
+    # Предохранитель дрейфа: N подряд layout_drift одного критического селектора.
+    SELECTOR_DRIFT_BREAKER_THRESHOLD: int = 3
     VACANCY_TTL_DAYS: int = 45
     MAX_USES_PER_VACANCY: int = 2
     ERROR_REPORT_HOUR: int = 19

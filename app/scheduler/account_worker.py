@@ -17,6 +17,7 @@ from app.db.repositories.account_state_repo import (
     is_auth_pause_state,
 )
 from app.db.repositories.response_error_repo import ResponseErrorRepository
+from app.db.repositories.selector_breaker_repo import SelectorBreakerRepository
 from app.db.repositories.vacancy_repo import VacancyRepository
 from app.hh_client.cookie_loader import (
     cookie_file_digest,
@@ -716,6 +717,11 @@ class AccountWorker:
                 )
 
         if v_id is None:
+            async with AsyncSessionLocal() as s_breaker:
+                if await SelectorBreakerRepository(s_breaker).is_open("response"):
+                    self.log.error("⛔ Отклики остановлены: открыт предохранитель response")
+                    await self._interruptible_sleep(60, watch_pause=False)
+                    return
             self.consecutive_failures += 1
             wait_min = 30 if self.consecutive_failures >= 5 else 10
             self.log.warning(
@@ -865,6 +871,17 @@ class AccountWorker:
                 v_id, v_title, v_url, status_value,
                 effects.error_text or ""
             )
+            async with AsyncSessionLocal() as s_breaker:
+                opened = await SelectorBreakerRepository(s_breaker).record_drift(
+                    "response",
+                    "respond_button",
+                    f"layout_drift: {effects.error_text or ''}",
+                    immediate=False,
+                )
+                if opened:
+                    self.log.error(
+                        "🚨 Предохранитель response открыт: selector=respond_button"
+                    )
             return
 
         if status_value == ResponseStatus.UNCONFIRMED.value:

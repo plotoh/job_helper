@@ -155,6 +155,19 @@ class VacancyRepository(IVacancyRepository):
           3) random() — чтобы аккаунты не дрались за одну.
         Freshness считается в PostgreSQL, отдельно от score.
         """
+        # Открытый response-предохранитель: не захватываем вакансии.
+        from app.db.models import SelectorBreaker
+
+        breaker_open = await self.session.execute(
+            select(SelectorBreaker.id)
+            .where(
+                SelectorBreaker.subsystem == "response",
+                SelectorBreaker.status == "open",
+            )
+            .limit(1)
+        )
+        if breaker_open.scalar_one_or_none() is not None:
+            return None
         levels = ['regular']
         if include_junior:
             levels.append('junior')

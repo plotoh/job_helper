@@ -67,19 +67,25 @@ def classify_schema(
 
     model_columns = _model_columns()
     missing_tables = set(model_columns) - tables
-    if missing_tables:
-        return "partial", f"нет таблиц: {', '.join(sorted(missing_tables))}"
+    existing_model_tables = set(model_columns) & tables
+    # Таблицы, добавленные миграциями после 0001_baseline (create_all-era DB
+    # их не имеет; stamp baseline + upgrade их создаст).
+    post_baseline_tables = {"selector_breaker"}
+    missing_baseline_tables = missing_tables - post_baseline_tables
+    if missing_baseline_tables:
+        return "partial", f"нет таблиц: {', '.join(sorted(missing_baseline_tables))}"
 
     head_missing = [
         f"{table}.{column}"
         for table, cols in model_columns.items()
+        if table in existing_model_tables
         for column in sorted(cols - columns.get(table, set()))
     ]
     managed_present = MANAGED_INDEXES & indexes
 
     # Схема уже соответствует актуальным моделям (create_all последним
     # снимком): штампуем head, иначе 0003 упадёт на дублях колонки/индексов.
-    if not head_missing and managed_present == MANAGED_INDEXES:
+    if not missing_tables and not head_missing and managed_present == MANAGED_INDEXES:
         return "head", "схема соответствует актуальным моделям"
 
     # Схема в снимке 0001: отличительные признаки — нет accounts.updated_at,
@@ -92,6 +98,7 @@ def classify_schema(
     baseline_missing = [
         f"{table}.{column}"
         for table, cols in baseline_columns.items()
+        if table in existing_model_tables
         for column in sorted(cols - columns.get(table, set()))
     ]
     if (
@@ -99,9 +106,17 @@ def classify_schema(
         and "updated_at" not in columns.get("accounts", set())
         and not managed_present
     ):
-        return "baseline", "схема соответствует снимку 0001_baseline"
+        detail = "схема соответствует снимку 0001_baseline"
+        if missing_tables:
+            detail += (
+                "; отсутствуют новые таблицы (будут созданы upgrade): "
+                + ", ".join(sorted(missing_tables))
+            )
+        return "baseline", detail
 
     details = []
+    if missing_tables:
+        details.append(f"нет таблиц: {', '.join(sorted(missing_tables))}")
     if head_missing:
         details.append(f"нет колонок актуальных моделей: {', '.join(head_missing[:10])}")
     if managed_present and managed_present != MANAGED_INDEXES:

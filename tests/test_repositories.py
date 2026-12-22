@@ -279,3 +279,85 @@ async def test_vacancy_repo_get_random_unresponded(session: AsyncSession, test_a
     )
     assert result is not None
     assert result.hh_id == "test123"
+
+async def test_selector_breaker_threshold_and_reset(session: AsyncSession):
+    from app.db.repositories.selector_breaker_repo import (
+        _CONSECUTIVE_DRIFTS,
+        SelectorBreakerRepository,
+    )
+
+    _CONSECUTIVE_DRIFTS.clear()
+    repo = SelectorBreakerRepository(session)
+    assert await repo.is_open("parsing") is False
+
+    opened = await repo.record_drift(
+        "parsing", "list.cards", "drift-1", threshold=3
+    )
+    assert opened is None
+    opened = await repo.record_drift(
+        "parsing", "list.cards", "drift-2", threshold=3
+    )
+    assert opened is None
+    opened = await repo.record_drift(
+        "parsing", "list.cards", "drift-3", threshold=3
+    )
+    assert opened is not None
+    assert opened.status == "open"
+    assert opened.subsystem == "parsing"
+    assert opened.selector == "list.cards"
+
+    # Повторное срабатывание не создаёт вторую open-строку.
+    opened2 = await repo.record_drift(
+        "parsing", "list.cards", "drift-4", threshold=3, immediate=True
+    )
+    assert opened2 is None
+    assert await repo.is_open("parsing") is True
+
+    reset_rows = await repo.reset_open(
+        subsystem="parsing",
+        selector="list.cards",
+        reset_by="test",
+        reset_note="fixed",
+    )
+    assert len(reset_rows) == 1
+    assert reset_rows[0].status == "closed"
+    assert reset_rows[0].reset_by == "test"
+    assert reset_rows[0].reset_note == "fixed"
+    assert await repo.is_open("parsing") is False
+
+
+async def test_selector_breaker_immediate_and_separate_subsystems(session: AsyncSession):
+    from app.db.repositories.selector_breaker_repo import (
+        _CONSECUTIVE_DRIFTS,
+        SelectorBreakerRepository,
+    )
+
+    _CONSECUTIVE_DRIFTS.clear()
+    repo = SelectorBreakerRepository(session)
+    opened = await repo.record_drift(
+        "response", "respond_button", "all failed", immediate=True, threshold=3
+    )
+    assert opened is not None
+    assert opened.status == "open"
+    assert await repo.is_open("response") is True
+    assert await repo.is_open("parsing") is False
+
+
+async def test_selector_breaker_threshold_accumulates_across_repo_instances(session: AsyncSession):
+    from app.db.repositories.selector_breaker_repo import (
+        _CONSECUTIVE_DRIFTS,
+        SelectorBreakerRepository,
+    )
+
+    _CONSECUTIVE_DRIFTS.clear()
+    for i in range(2):
+        opened = await SelectorBreakerRepository(session).record_drift(
+            "parsing", "list.cards", f"drift-{i}", threshold=3
+        )
+        assert opened is None
+
+    opened = await SelectorBreakerRepository(session).record_drift(
+        "parsing", "list.cards", "drift-2", threshold=3
+    )
+    assert opened is not None
+    assert opened.status == "open"
