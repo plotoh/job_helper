@@ -289,6 +289,7 @@ async def select_and_claim(
             await session.refresh(vacancy)
         return vacancy
 
+    await session.commit()
     return None
 
 
