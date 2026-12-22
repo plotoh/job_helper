@@ -320,18 +320,24 @@ async def test_wo_soprovod_has_separate_metric(alerts_factory):
     day_start = msk_day_start_utc_naive(date(2026, 12, 14))
     async with alerts_factory() as session:
         _seed_fresh_parsing(session, now)
-        session.add(
+        session.add_all([
             AccountVacancy(
                 account_id=1, hh_id="v1", responded=True,
                 response_status="wo_soprovod",
                 response_date=day_start + timedelta(hours=2),
-            )
-        )
+            ),
+            AccountVacancy(
+                account_id=1, hh_id="v2", responded=True,
+                response_status="success",
+                response_date=day_start + timedelta(hours=2),
+            ),
+        ])
         await session.commit()
 
     alerts, metrics = await _collect()
     assert alerts == []
-    assert metrics["responses_today_success"] == 1
+    assert metrics["responses_today_success"] == 2
+    assert metrics["responses_today_success_with_letter"] == 1
     assert metrics["responses_today_wo_soprovod"] == 1
 
 

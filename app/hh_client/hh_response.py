@@ -13,6 +13,7 @@ from playwright.async_api import BrowserContext
 from app.hh_client import debug_dump, page_utils, response_actions, response_states
 from app.hh_client.error_types import ResponseErrorType
 from app.hh_client.interfaces import IResponseService
+from app.hh_client.layout_drift import RESPONSE_LAYOUT_DRIFT_DEFAULT_DETAILS
 from app.hh_client.response_errors import (
     AuthUndeterminedError,
     TransientResponseError,
@@ -170,9 +171,6 @@ class HHResponseService(IResponseService):
     async def _has_success_marker(self, page) -> bool:
         return await response_states.has_success_marker(page)
 
-    async def _has_letter_sent_marker(self, page) -> bool:
-        return await response_states.has_letter_sent_marker(page)
-
     async def _has_response_without_letter_marker(self, page) -> bool:
         return await response_states.has_response_without_letter_marker(page)
 
@@ -210,31 +208,33 @@ class HHResponseService(IResponseService):
         """Приложить письмо и подтвердить исход перезагрузкой страницы.
 
         Провал прикладывания (FAILED) и TEST_REQUIRED/AUTH_REQUIRED не
-        переклассифицируются. SUCCESS/WO_SOPROVOD/UNCONFIRMED (и легаси
-        OUTCOME_UNKNOWN) подтверждаем фактическим состоянием вакансии после
-        reload: подтверждённый успех не теряется, если reload показывает only
-        already_responded, а неопределённость остаётся UNCONFIRMED.
+        переклассифицируются. SUCCESS/UNCONFIRMED (и легаси OUTCOME_UNKNOWN)
+        подтверждаем фактическим состоянием вакансии после reload. Провал
+        прикладывания никогда не превращается в WO_SOPROVOD: если после
+        подтверждённого submit reload показал «без письма», это FAILED;
+        неопределённость остаётся UNCONFIRMED.
         """
         status = await self._attach_cover_letter(page, message)
         if status not in (
             ResponseStatus.SUCCESS,
-            ResponseStatus.WO_SOPROVOD,
             ResponseStatus.UNCONFIRMED,
             ResponseStatus.OUTCOME_UNKNOWN,
         ):
             return status
-        confirmed: ResponseStatus | None = None
-        if status in (ResponseStatus.SUCCESS, ResponseStatus.WO_SOPROVOD):
-            confirmed = status
-        elif status == ResponseStatus.UNCONFIRMED:
-            # Неопределённый исход прикладывания нельзя понизить до
-            # already_responded: письмо могло и не приложиться.
-            confirmed = ResponseStatus.UNCONFIRMED
-        return await self._verify_and_dump(
+        preserved = (
+            status
+            if status in (ResponseStatus.SUCCESS, ResponseStatus.UNCONFIRMED)
+            else None
+        )
+        verified = await self._verify_and_dump(
             page,
             "unconfirmed_after_attach",
-            confirmed_status=confirmed,
+            preserved_status=preserved,
         )
+        if status == ResponseStatus.SUCCESS and verified == ResponseStatus.WO_SOPROVOD:
+            # Письмо не приложилось: это не успех с письмом и не wo_soprovod.
+            return ResponseStatus.FAILED
+        return verified
 
     # ---------- Основной метод ----------
 
@@ -281,7 +281,7 @@ class HHResponseService(IResponseService):
                 error_type=ResponseErrorType.LAYOUT_DRIFT.value,
                 details=(
                     self._last_error_details
-                    or "дрейф вёрстки: селектор не найден"
+                    or RESPONSE_LAYOUT_DRIFT_DEFAULT_DETAILS
                 ),
                 screenshot=self._last_debug_screenshot,
             )
@@ -312,36 +312,37 @@ class HHResponseService(IResponseService):
         page,
         dump_tag: str,
         *,
-        confirmed_success: bool = False,
-        confirmed_status: ResponseStatus | None = None,
+        preserved_status: ResponseStatus | None = None,
     ) -> ResponseStatus:
         """Верифицировать исход reload'ом; при UNCONFIRMED сохранить дамп.
 
-        confirmed_success/confirmed_status означают, что исход уже был
-        подтверждён hh.ru до перезагрузки: если после reload страница
-        показывает только «уже откликались» (маркер мог не отрисоваться),
-        сохраняем подтверждённый статус, а не понижаем его до
-        ALREADY_RESPONDED. Для неопределённого attach исход остаётся
-        UNCONFIRMED, а не превращается в already_responded.
+        preserved_status — исход, уже полученный до перезагрузки:
+        - ALREADY_RESPONDED после reload не понижает его (маркер мог не
+          отрисоваться);
+        - UNCONFIRMED может подтвердиться reload'ом до SUCCESS, но не
+          превращается в WO_SOPROVOD;
+        - подтверждённый WO_SOPROVOD не превращается в SUCCESS (например,
+          если reload показал кнопку «Приложить письмо»).
         """
         verified = await self._verify_post_click_outcome(page)
-        if confirmed_status is None and confirmed_success:
-            confirmed_status = ResponseStatus.SUCCESS
-        confirmed_statuses = (
-            ResponseStatus.SUCCESS,
-            ResponseStatus.WO_SOPROVOD,
-            ResponseStatus.UNCONFIRMED,
-        )
-        if (
-            confirmed_status in confirmed_statuses
-            and verified == ResponseStatus.ALREADY_RESPONDED
-        ):
-            logger.info(
-                "✅ Подтверждённый/неопределённый исход %s сохранён после "
-                "reload (на странице только already_responded)",
-                confirmed_status,
-            )
-            verified = confirmed_status
+        if preserved_status is not None:
+            if verified == ResponseStatus.ALREADY_RESPONDED:
+                logger.info(
+                    "✅ Сохранён исход %s после reload "
+                    "(на странице только already_responded)",
+                    preserved_status,
+                )
+                verified = preserved_status
+            elif (
+                preserved_status == ResponseStatus.UNCONFIRMED
+                and verified == ResponseStatus.WO_SOPROVOD
+            ):
+                verified = ResponseStatus.UNCONFIRMED
+            elif (
+                preserved_status == ResponseStatus.WO_SOPROVOD
+                and verified == ResponseStatus.SUCCESS
+            ):
+                verified = ResponseStatus.WO_SOPROVOD
         if verified == ResponseStatus.UNCONFIRMED:
             await self._dump_page_debug(page, dump_tag)
         return verified
@@ -479,7 +480,9 @@ class HHResponseService(IResponseService):
                 # Маркер на текущей странице — ещё не подтверждение:
                 # перезагружаем и проверяем фактическое состояние вакансии.
                 return await self._verify_and_dump(
-                    page, "success_not_verified", confirmed_success=True
+                    page,
+                    "success_not_verified",
+                    preserved_status=ResponseStatus.SUCCESS,
                 )
             if kind == "wo_soprovod":
                 # Явное подтверждение hh.ru, что отклик ушёл без письма:
@@ -487,7 +490,7 @@ class HHResponseService(IResponseService):
                 return await self._verify_and_dump(
                     page,
                     "wo_soprovod_not_verified",
-                    confirmed_status=ResponseStatus.WO_SOPROVOD,
+                    preserved_status=ResponseStatus.WO_SOPROVOD,
                 )
             if kind == "already":
                 return ResponseStatus.ALREADY_RESPONDED
@@ -504,11 +507,21 @@ class HHResponseService(IResponseService):
                     ResponseStatus.SUCCESS,
                     ResponseStatus.OUTCOME_UNKNOWN,
                 ):
-                    return await self._verify_and_dump(
+                    preserved = (
+                        ResponseStatus.SUCCESS
+                        if status == ResponseStatus.SUCCESS
+                        else None
+                    )
+                    verified = await self._verify_and_dump(
                         page,
                         "unconfirmed_after_submit",
-                        confirmed_success=status == ResponseStatus.SUCCESS,
+                        preserved_status=preserved,
                     )
+                    if verified == ResponseStatus.WO_SOPROVOD:
+                        # Письмо не ушло вместе с откликом — не успех с письмом
+                        # и не wo_soprovod (это провал прикладывания письма).
+                        return ResponseStatus.FAILED
+                    return verified
                 return status
 
             logger.warning(f"❓ Неизвестное состояние после клика: {kind}")

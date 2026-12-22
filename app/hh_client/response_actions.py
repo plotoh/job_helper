@@ -101,28 +101,38 @@ async def find_submit_button(page, timeout: float = 3.0):
     return btn
 
 
-async def wait_for_attach_outcome(service: HHResponseService, page):
-    async def _probe():
-        if await service._is_test_modal(page):
-            return ResponseStatus.TEST_REQUIRED
-        if await service._has_response_without_letter_marker(page):
-            # Явное подтверждение, что письмо не приложено: провал attach.
-            return ResponseStatus.FAILED
-        if await service._has_success_marker(page):
-            return ResponseStatus.SUCCESS
-        if await service._is_login_required(page):
-            return ResponseStatus.AUTH_REQUIRED
-        code = await service._get_error_code(page)
-        if code:
-            return status_from_error_code(code) or ResponseStatus.FAILED
-        if await service._has_error_notification(page):
-            return ResponseStatus.FAILED
-        return None
+async def _probe_outcome(service: HHResponseService, page):
+    if await service._is_test_modal(page):
+        return ResponseStatus.TEST_REQUIRED
+    if await service._has_response_without_letter_marker(page):
+        # Явное подтверждение «без письма» после отправки письма — провал
+        # прикладывания, а не success с письмом.
+        return ResponseStatus.FAILED
+    if await service._has_success_marker(page):
+        return ResponseStatus.SUCCESS
+    if await service._is_login_required(page):
+        return ResponseStatus.AUTH_REQUIRED
+    code = await service._get_error_code(page)
+    if code:
+        return status_from_error_code(code) or ResponseStatus.FAILED
+    if await service._has_error_notification(page):
+        return ResponseStatus.FAILED
+    return None
 
+
+async def _wait_for_outcome(
+    service: HHResponseService, page, timeout: float
+) -> ResponseStatus | None:
     return await page_utils.poll_until(
-        _probe,
-        timeout=ATTACH_OUTCOME_WAIT_SECONDS,
+        lambda: _probe_outcome(service, page),
+        timeout=timeout,
         interval=POLL_INTERVAL_SECONDS,
+    )
+
+
+async def wait_for_attach_outcome(service: HHResponseService, page):
+    return await _wait_for_outcome(
+        service, page, timeout=ATTACH_OUTCOME_WAIT_SECONDS
     )
 
 
@@ -195,8 +205,8 @@ async def attach_cover_letter(
         return status
 
     # Маркера успеха нет — отклик мог уйти, но подтверждения нет.
+    # Дамп сохранит _verify_and_dump после reload-проверки.
     logger.warning("⚠️ Письмо отправлено, но маркер успеха не найден")
-    await service._dump_page_debug(page, "attach_outcome_unconfirmed")
     return ResponseStatus.UNCONFIRMED
 
 
@@ -225,27 +235,8 @@ async def select_resume_if_needed(
 
 
 async def wait_for_submit_outcome(service: HHResponseService, page):
-    async def _probe():
-        if await service._is_test_modal(page):
-            return ResponseStatus.TEST_REQUIRED
-        if await service._has_response_without_letter_marker(page):
-            # Письмо не ушло вместе с откликом: это не success с письмом.
-            return ResponseStatus.FAILED
-        if await service._has_success_marker(page):
-            return ResponseStatus.SUCCESS
-        if await service._is_login_required(page):
-            return ResponseStatus.AUTH_REQUIRED
-        code = await service._get_error_code(page)
-        if code:
-            return status_from_error_code(code) or ResponseStatus.FAILED
-        if await service._has_error_notification(page):
-            return ResponseStatus.FAILED
-        return None
-
-    return await page_utils.poll_until(
-        _probe,
-        timeout=SUBMIT_OUTCOME_WAIT_SECONDS,
-        interval=POLL_INTERVAL_SECONDS,
+    return await _wait_for_outcome(
+        service, page, timeout=SUBMIT_OUTCOME_WAIT_SECONDS
     )
 
 

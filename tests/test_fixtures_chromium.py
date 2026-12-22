@@ -583,6 +583,7 @@ async def test_response_service_post_click_verification(
         (["success"], ResponseStatus.SUCCESS),
         (["already_responded"], ResponseStatus.SUCCESS),
         (["response_button"], ResponseStatus.UNCONFIRMED),
+        (["success_without_letter"], ResponseStatus.WO_SOPROVOD),
     ],
 )
 async def test_response_service_confirmed_success_branch(
@@ -618,6 +619,8 @@ async def test_response_service_confirmed_success_branch(
     [
         (["success_without_letter"], ResponseStatus.WO_SOPROVOD),
         (["already_responded"], ResponseStatus.WO_SOPROVOD),
+        # Reload с кнопкой «Приложить письмо» не должен превращать в success.
+        (["letter_field"], ResponseStatus.WO_SOPROVOD),
     ],
 )
 async def test_response_service_confirmed_wo_soprovod_branch(
@@ -654,6 +657,7 @@ async def test_response_service_confirmed_wo_soprovod_branch(
         ("success", ["success"], ResponseStatus.SUCCESS),
         ("success", ["already_responded"], ResponseStatus.SUCCESS),
         ("success", ["response_button"], ResponseStatus.UNCONFIRMED),
+        ("success", ["success_without_letter"], ResponseStatus.FAILED),
         (None, ["success"], ResponseStatus.SUCCESS),
         (None, ["error"], ResponseStatus.FAILED),
         (None, ["response_button"], ResponseStatus.UNCONFIRMED),
@@ -744,6 +748,27 @@ async def test_response_service_letter_field_branch(
             "letter_field",
             None,
             ["response_button"],
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            "letter_field",
+            "success",
+            ["success_without_letter"],
+            ResponseStatus.FAILED,
+            True,
+        ),
+        (
+            "letter_field",
+            None,
+            ["success_without_letter"],
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            "letter_field",
+            None,
+            ["letter_field"],
             ResponseStatus.UNCONFIRMED,
             True,
         ),

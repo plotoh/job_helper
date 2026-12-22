@@ -53,5 +53,14 @@ SUCCESS_STATUSES = frozenset({
     ResponseStatus.WO_SOPROVOD.value,
 })
 
+# Исходы, которые не являются попыткой аккаунта (GLOSSARY «Попытка отклика»).
+NON_ATTEMPT_STATUSES = frozenset({
+    ResponseStatus.AUTH_REQUIRED.value,
+    ResponseStatus.LAYOUT_DRIFT.value,
+    ResponseStatus.TEST_REQUIRED.value,
+    ResponseStatus.OTHER_COUNTRY.value,
+    ResponseStatus.ARCHIVED.value,
+})
+
 # «В полёте»: отклик начат, но результат ещё не записан.
 PENDING_STATUS = "pending"

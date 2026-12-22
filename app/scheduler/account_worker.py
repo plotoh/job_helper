@@ -863,7 +863,7 @@ class AccountWorker:
             )
             await self._log_response(
                 v_id, v_title, v_url, status_value,
-                result.details or 'дрейф вёрстки: селектор не найден'
+                effects.error_text or ""
             )
             return
 

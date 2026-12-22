@@ -496,10 +496,11 @@ async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
     dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
 
     confirmed = await service._verify_and_dump(
-        page, "success_not_verified", confirmed_success=True
+        page, "success_not_verified",
+        preserved_status=ResponseStatus.SUCCESS,
     )
     unconfirmed = await service._verify_and_dump(
-        page, "success_not_verified", confirmed_success=False
+        page, "success_not_verified"
     )
 
     assert confirmed == ResponseStatus.SUCCESS
@@ -521,7 +522,7 @@ async def test_verify_and_dump_keeps_confirmed_wo_soprovod_over_already(mocker):
     result = await service._verify_and_dump(
         page,
         "wo_soprovod_not_verified",
-        confirmed_status=ResponseStatus.WO_SOPROVOD,
+        preserved_status=ResponseStatus.WO_SOPROVOD,
     )
 
     assert result == ResponseStatus.WO_SOPROVOD
@@ -529,20 +530,57 @@ async def test_verify_and_dump_keeps_confirmed_wo_soprovod_over_already(mocker):
 
 
 @pytest.mark.parametrize(
-    "attach_status,verified_status,expected,expects_verify",
+    "preserved_status,verified_status,expected",
     [
         (
             ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.SUCCESS,
             ResponseStatus.WO_SOPROVOD,
-            ResponseStatus.WO_SOPROVOD,
-            True,
         ),
         (
-            ResponseStatus.WO_SOPROVOD,
-            ResponseStatus.ALREADY_RESPONDED,
-            ResponseStatus.WO_SOPROVOD,
-            True,
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
         ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.UNCONFIRMED,
+        ),
+    ],
+)
+async def test_verify_and_dump_preserves_outcome_semantics(
+    mocker, preserved_status, verified_status, expected
+):
+    """Reload не превращает wo_soprovod в success, а unconfirmed — в wo_soprovod.
+
+    Подтверждённый reload'ом success может закрыть неопределённость.
+    """
+    service = HHResponseService()
+    page = mocker.Mock()
+    mocker.patch.object(
+        service,
+        "_verify_post_click_outcome",
+        AsyncMock(return_value=verified_status),
+    )
+    dump = mocker.patch.object(
+        debug_dump, "dump_page_debug", AsyncMock(return_value="logs/debug/a.png")
+    )
+
+    result = await service._verify_and_dump(
+        page, "check_after_reload", preserved_status=preserved_status
+    )
+
+    assert result == expected
+    if expected == ResponseStatus.UNCONFIRMED:
+        dump.assert_awaited_once()
+    else:
+        dump.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "attach_status,verified_status,expected,expects_verify",
+    [
         (
             ResponseStatus.FAILED,
             ResponseStatus.SUCCESS,
@@ -570,7 +608,7 @@ async def test_verify_and_dump_keeps_confirmed_wo_soprovod_over_already(mocker):
         (
             ResponseStatus.SUCCESS,
             ResponseStatus.WO_SOPROVOD,
-            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.FAILED,
             True,
         ),
         (
@@ -583,6 +621,24 @@ async def test_verify_and_dump_keeps_confirmed_wo_soprovod_over_already(mocker):
             ResponseStatus.UNCONFIRMED,
             ResponseStatus.ALREADY_RESPONDED,
             ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.SUCCESS,
+            ResponseStatus.SUCCESS,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.UNCONFIRMED,
+            True,
+        ),
+        (
+            ResponseStatus.UNCONFIRMED,
+            ResponseStatus.FAILED,
+            ResponseStatus.FAILED,
             True,
         ),
         (
@@ -664,6 +720,26 @@ async def test_wait_outcomes_treat_without_letter_marker_as_failure(
     result = await getattr(service, wait_method)(page)
 
     assert result == ResponseStatus.FAILED
+
+
+def test_without_letter_markers_ignore_pre_send_hints():
+    """Подсказка до отправки не должна выглядеть подтверждением без письма."""
+    import re
+
+    from app.hh_client.selectors.response import (
+        RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS,
+    )
+
+    hint = "Отправить отклик без сопроводительного письма"
+    assert not any(
+        re.search(pattern, hint, re.IGNORECASE)
+        for pattern in RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS
+    )
+    confirmed = "Отклик отправлен без сопроводительного письма"
+    assert any(
+        re.search(pattern, confirmed, re.IGNORECASE)
+        for pattern in RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS
+    )
 
 
 def test_status_from_error_code():

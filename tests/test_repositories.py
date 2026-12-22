@@ -114,14 +114,19 @@ async def test_errors_since_counts_null_error_type(
     await repo.add(
         test_account.id, test_vacancy.hh_id, "unconfirmed", "unconfirmed"
     )
+    await repo.add(
+        test_account.id, test_vacancy.hh_id, "drift", "layout_drift"
+    )
 
     since = datetime(2020, 1, 1)
-    # unconfirmed не входит в ошибки доли ошибок (отдельная метрика/счётчик).
+    # unconfirmed и layout_drift не входят в ошибки доли ошибок
+    # (отдельные метрики/счётчики/алерты).
     assert await errors_since(session, since) == 3
     assert await errors_since(session, since, error_type="outcome_unknown") == 1
     assert await errors_since(session, since, error_type="auth_required") == 1
     assert await errors_since(session, since, error_type="auth_unknown") == 1
     assert await errors_since(session, since, error_type="unconfirmed") == 1
+    assert await errors_since(session, since, error_type="layout_drift") == 1
 
     from app.db.stats import unconfirmed_count_since
 
@@ -137,7 +142,7 @@ async def test_stats_helpers_for_wo_soprovod_and_response_layout_drift(
     from app.db.stats import (
         response_layout_drift_since,
         responses_for_account,
-        wo_soprovod_today,
+        responses_today,
     )
     from app.utils.time_utils import utc_now_naive
 
@@ -146,25 +151,72 @@ async def test_stats_helpers_for_wo_soprovod_and_response_layout_drift(
     await repo.add(
         test_account.id, test_vacancy.hh_id, "drift", "layout_drift"
     )
-    session.add(
+    session.add_all([
         AccountVacancy(
             account_id=test_account.id,
             hh_id=test_vacancy.hh_id,
             responded=True,
             response_status="wo_soprovod",
             response_date=now,
-        )
-    )
+        ),
+        AccountVacancy(
+            account_id=test_account.id,
+            hh_id="with-letter",
+            responded=True,
+            response_status="success",
+            response_date=now,
+        ),
+    ])
     await session.commit()
 
     since = now - timedelta(hours=1)
-    assert await wo_soprovod_today(session, since) == 1
+    today_counts = await responses_today(session, since)
+    assert today_counts.success == 2
+    assert today_counts.success_with_letter == 1
+    assert today_counts.wo_soprovod == 1
     assert await response_layout_drift_since(session, since) == 1
     counts = responses_for_account(
-        {(int(test_account.id), "wo_soprovod"): 1}, int(test_account.id)
+        {
+            (int(test_account.id), "wo_soprovod"): 1,
+            (int(test_account.id), "success"): 1,
+        },
+        int(test_account.id),
     )
-    assert counts.success == 1
+    assert counts.success == 2
+    assert counts.success_with_letter == 1
     assert counts.wo_soprovod == 1
+
+
+async def test_mark_responded_non_attempt_does_not_mark_responded(
+    session: AsyncSession, test_account, test_vacancy
+):
+    """layout_drift/auth_required — не отклик: responded=False в account_vacancy."""
+    from app.db.models import AccountVacancy
+
+    repo = VacancyRepository(session)
+    await repo.mark_responded(
+        test_account.id, test_vacancy.hh_id, status="layout_drift"
+    )
+    row = (await session.execute(
+        AccountVacancy.__table__.select().where(
+            AccountVacancy.account_id == test_account.id,
+            AccountVacancy.hh_id == test_vacancy.hh_id,
+        )
+    )).one()
+    assert row.response_status == "layout_drift"
+    assert row.responded is False
+
+    await repo.mark_responded(
+        test_account.id, test_vacancy.hh_id, status="success"
+    )
+    row = (await session.execute(
+        AccountVacancy.__table__.select().where(
+            AccountVacancy.account_id == test_account.id,
+            AccountVacancy.hh_id == test_vacancy.hh_id,
+        )
+    )).one()
+    assert row.response_status == "success"
+    assert row.responded is True
 
 
 async def test_mark_completed(session: AsyncSession, test_account):

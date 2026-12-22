@@ -27,8 +27,6 @@ from app.hh_client.selectors.response import (
     GUEST_MARKERS,
     IFRAME_SELECTOR,
     LETTER_FIELD_SELECTORS,
-    LETTER_SENT_SELECTORS,
-    LETTER_SENT_TEXT_PATTERNS,
     LOGGED_IN_DOM_FALLBACK_MARKERS,
     LOGGED_IN_MARKERS,
     LOGIN_FORM_SELECTORS,
@@ -206,38 +204,26 @@ async def is_login_required(page) -> bool:
     return False
 
 
+async def _has_marker(page, selectors, patterns) -> bool:
+    _, loc = await page_utils.first_visible_match(page, selectors)
+    if loc is not None:
+        return True
+    for pattern in patterns:
+        if await has_visible_text_pattern(page, pattern):
+            return True
+    return False
+
+
 async def has_success_marker(page) -> bool:
-    _, loc = await page_utils.first_visible_match(page, SUCCESS_SELECTORS)
-    if loc is not None:
-        return True
-    for pattern in SUCCESS_TEXT_PATTERNS:
-        if await has_visible_text_pattern(page, pattern):
-            return True
-    return False
-
-
-async def has_letter_sent_marker(page) -> bool:
-    """hh.ru явно подтвердил отправку сопроводительного письма."""
-    _, loc = await page_utils.first_visible_match(page, LETTER_SENT_SELECTORS)
-    if loc is not None:
-        return True
-    for pattern in LETTER_SENT_TEXT_PATTERNS:
-        if await has_visible_text_pattern(page, pattern):
-            return True
-    return False
+    return await _has_marker(page, SUCCESS_SELECTORS, SUCCESS_TEXT_PATTERNS)
 
 
 async def has_response_without_letter_marker(page) -> bool:
     """hh.ru явно подтвердил отклик без сопроводительного письма."""
-    _, loc = await page_utils.first_visible_match(
-        page, RESPONSE_WITHOUT_LETTER_SELECTORS
+    return await _has_marker(
+        page, RESPONSE_WITHOUT_LETTER_SELECTORS,
+        RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS,
     )
-    if loc is not None:
-        return True
-    for pattern in RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS:
-        if await has_visible_text_pattern(page, pattern):
-            return True
-    return False
 
 
 async def find_letter_field(page_or_frame):
@@ -282,8 +268,10 @@ async def locate_letter_field(service: HHResponseService, page):
 
 
 # Единый порядок приоритетов классификации страницы hh.ru (сверху вниз):
-#   test modal → login → archived → attach → success → already responded →
-#   error code → error notification.
+#   test modal → login → archived → wo_soprovod (явное подтверждение без
+#   письма) → attach → success → already responded → error code → error
+#   notification. Явное подтверждение «без письма» важнее кнопки «Приложить
+#   письмо»: иначе подтверждённый wo_soprovod маскируется под attach/success.
 # Пост-клик детекция и reload-верификация используют общий каскад
 # _classify_post_click_kind, чтобы порядок не расходился между сценариями.
 # detect_post_click_state продолжает каскад полем письма, выбором резюме и
@@ -300,15 +288,14 @@ async def _classify_post_click_kind(
         return ("login", None)
     if await service._is_vacancy_archived(page):
         return ("archived", None)
-    attach_btn = await service._find_attach_button(page)
-    if attach_btn is not None:
-        # Кнопка «Приложить письмо» появляется у уже отправленного отклика.
-        return ("attach", attach_btn)
     if await service._has_response_without_letter_marker(page):
         # Явное подтверждение hh.ru, что отклик ушёл без письма.
         return ("wo_soprovod", None)
-    if await service._has_letter_sent_marker(page):
-        return ("success", None)
+    attach_btn = await service._find_attach_button(page)
+    if attach_btn is not None:
+        # Кнопка «Приложить письмо» появляется у уже отправленного отклика,
+        # но сама по себе не подтверждает успех с письмом.
+        return ("attach", attach_btn)
     if await service._has_success_marker(page):
         return ("success", None)
     if await service._is_already_responded(page):
@@ -330,11 +317,15 @@ def _status_from_classified(
         return ResponseStatus.AUTH_REQUIRED
     if kind == "archived":
         return ResponseStatus.ARCHIVED
-    if kind in ("attach", "success"):
-        return ResponseStatus.SUCCESS
     if kind == "wo_soprovod":
         return ResponseStatus.WO_SOPROVOD
+    if kind == "success":
+        return ResponseStatus.SUCCESS
     if kind == "already":
+        return ResponseStatus.ALREADY_RESPONDED
+    if kind == "attach":
+        # Кнопка «Приложить письмо» — не подтверждение успеха с письмом;
+        # для reload-верификации это состояние «уже откликались».
         return ResponseStatus.ALREADY_RESPONDED
     if kind == "error":
         code = payload if isinstance(payload, str) else None

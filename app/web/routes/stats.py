@@ -33,10 +33,9 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
 
     today = msk_now().date()
     start_of_day = msk_day_start_utc_naive(today)
-    responses_success, responses_unknown = await db_stats.responses_today(
+    response_counts_today = await db_stats.responses_today(
         session, start_of_day
     )
-    wo_soprovod_today = await db_stats.wo_soprovod_today(session, start_of_day)
     errors_today_total = await db_stats.errors_since(session, start_of_day)
     unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     parsing_failures_today = await db_stats.parsing_failures_since(
@@ -72,6 +71,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
             "manual_override": bool(state.manual_override) if state else False,
             "auth_paused": is_auth_pause_state(state),
             "responses_today": resp_acc.success,
+            "success_with_letter_today": resp_acc.success_with_letter,
             "wo_soprovod_today": resp_acc.wo_soprovod,
             "unknown_today": resp_acc.unknown,
             "unconfirmed_today": resp_acc.unconfirmed,
@@ -83,12 +83,16 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
         "vacancies_total": total_vacancies,
         "vacancies_actual": actual_vacancies,
         "accounts_total": total_accounts,
-        "responses_today": responses_success,
-        "wo_soprovod_today": wo_soprovod_today,
-        "unknown_today": responses_unknown,
+        "responses_today": response_counts_today.success,
+        "success_with_letter_today": response_counts_today.success_with_letter,
+        "wo_soprovod_today": response_counts_today.wo_soprovod,
+        "unknown_today": response_counts_today.unknown,
         "unconfirmed_today": unconfirmed_today,
         "unknown_rate_today": round(
-            db_stats.unknown_rate(responses_success, responses_unknown), 4
+            db_stats.unknown_rate(
+                response_counts_today.success, response_counts_today.unknown
+            ),
+            4,
         ),
         "errors_today": errors_today_total,
         "parsing_layout_drift_today": parsing_layout_drift_today,
@@ -146,10 +150,9 @@ async def metrics(session: AsyncSession = Depends(get_session)):
 
     accounts_total = await db_stats.count_accounts(session)
     vacancies_actual = await db_stats.count_actual_vacancies(session)
-    responses_success, responses_unknown = await db_stats.responses_today(
+    response_counts_today = await db_stats.responses_today(
         session, start_of_day
     )
-    wo_soprovod_today = await db_stats.wo_soprovod_today(session, start_of_day)
     errors_last_hour = await db_stats.errors_since(session, hour_ago)
     unconfirmed_today = await db_stats.unconfirmed_count_since(session, start_of_day)
     auth_errors_last_hour = await db_stats.errors_since(
@@ -175,15 +178,20 @@ async def metrics(session: AsyncSession = Depends(get_session)):
         "# TYPE hhparser_vacancies_actual gauge",
         f"hhparser_vacancies_actual {vacancies_actual}",
         "# TYPE hhparser_responses_today gauge",
-        f'hhparser_responses_today{{outcome="success"}} {responses_success}',
-        f'hhparser_responses_today{{outcome="unknown"}} {responses_unknown}',
+        f'hhparser_responses_today{{outcome="success"}} '
+        f"{response_counts_today.success}",
+        f'hhparser_responses_today{{outcome="unknown"}} '
+        f"{response_counts_today.unknown}",
+        "# TYPE hhparser_success_with_letter_today gauge",
+        f"hhparser_success_with_letter_today "
+        f"{response_counts_today.success_with_letter}",
         "# TYPE hhparser_wo_soprovod_today gauge",
-        f"hhparser_wo_soprovod_today {wo_soprovod_today}",
+        f"hhparser_wo_soprovod_today {response_counts_today.wo_soprovod}",
         "# TYPE hhparser_unconfirmed_today gauge",
         f"hhparser_unconfirmed_today {unconfirmed_today}",
         "# TYPE hhparser_outcome_unknown_rate_today gauge",
         "hhparser_outcome_unknown_rate_today "
-        f"{db_stats.unknown_rate(responses_success, responses_unknown):.4f}",
+        f"{db_stats.unknown_rate(response_counts_today.success, response_counts_today.unknown):.4f}",
         "# TYPE hhparser_response_errors_last_hour gauge",
         f"hhparser_response_errors_last_hour {errors_last_hour}",
         "# TYPE hhparser_auth_errors_last_hour gauge",

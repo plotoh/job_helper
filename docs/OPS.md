@@ -71,12 +71,15 @@ LOG_MAX_TOTAL_BYTES=1073741824
   отложено.
 - `layout_drift` в отклике — не попытка аккаунта: пишется отдельной записью в
   `response_errors` с `error_type='layout_drift'` и debug-дампом, не списывает
-  `done_count`/`used_count`, не сливается с `failed`/`outcome_unknown`.
-  Вакансия остаётся в пуле и возвращается в выбор после исправления селектора.
+  `done_count`/`used_count`, не сливается с `failed`/`outcome_unknown` и не
+  входит в общую долю ошибок. Вакансия остаётся в пуле и возвращается в выбор
+  после исправления селектора. Полноценный предохранитель дрейфа (ADR-0002) —
+  отдельная задача #8; до него действует отдельный алерт `response_layout_drift`.
 - `wo_soprovod` ставится только при явном подтверждении hh.ru, что отклик ушёл
   без сопроводительного письма; помечается отдельно от `success` с письмом в
-  статусе и метриках. Провал прикладывания письма (нет кнопки/поля, ошибка
-  клика/заполнения/отправки) — `failed` или `unconfirmed`, не успех.
+  статусе и метриках (`success_with_letter_today` / `wo_soprovod_today`).
+  Провал прикладывания письма (нет кнопки/поля, ошибка клика/заполнения/
+  отправки) — `failed` или `unconfirmed`, не успех и не `wo_soprovod`.
 - Легаси-типы `auth_unknown`, `unknown_status`, `outcome_unknown` остаются в
   старых записях и не мигрируются; миграция `0007_auth_required` переводит
   только `auth` → `auth_required`. Серия из 3 `auth_unknown` по-прежнему
@@ -115,10 +118,11 @@ LOG_MAX_TOTAL_BYTES=1073741824
 |---|---|
 | `hhparser_accounts_total` | всего аккаунтов |
 | `hhparser_vacancies_actual` | актуальных вакансий |
-| `hhparser_responses_today{outcome="success"}` | успешные отклики за МСК-день (включая `wo_soprovod`) |
+| `hhparser_responses_today{outcome="success"}` | все подтверждённые успехи за МСК-день (`success` + `wo_soprovod`) |
 | `hhparser_responses_today{outcome="unknown"}` | исходы `outcome_unknown` |
+| `hhparser_success_with_letter_today` | подтверждённые отклики с письмом (`success`) за МСК-день |
 | `hhparser_wo_soprovod_today` | подтверждённые отклики без письма (`wo_soprovod`) за МСК-день |
-| `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown` и `unconfirmed`) |
+| `hhparser_response_errors_last_hour` | ошибки за час (без `outcome_unknown`, `unconfirmed` и `layout_drift` отклика) |
 | `hhparser_auth_errors_last_hour` | `auth_required` за час (только канонический тип, без легаси `auth_unknown`) |
 | `hhparser_unconfirmed_today` | `unconfirmed` отклики за МСК-день (без `outcome_unknown`) |
 | `hhparser_last_parsing_age_seconds` | сколько секунд назад завершался парсинг (`-1` — не было) |

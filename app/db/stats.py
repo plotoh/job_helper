@@ -26,13 +26,14 @@ _UNKNOWN_STATUS = ResponseStatus.OUTCOME_UNKNOWN.value
 _UNCONFIRMED_STATUS = ResponseStatus.UNCONFIRMED.value
 
 # outcome_unknown — не ошибка, а отдельная категория (у неё свой счётчик).
-# unconfirmed — тоже не ошибка для алерта доли ошибок (отдельная метрика/счётчик).
-# NULL-типы тоже ошибки, поэтому нужен is_(None), а не просто !=.
+# unconfirmed и layout_drift отклика — тоже отдельные метрики/алерты, не
+# входят в общую долю ошибок. NULL-типы тоже ошибки, поэтому нужен is_(None).
 NOT_UNKNOWN_ERROR = or_(
     ResponseError.error_type.is_(None),
     and_(
         ResponseError.error_type != ResponseErrorType.OUTCOME_UNKNOWN.value,
         ResponseError.error_type != ResponseErrorType.UNCONFIRMED.value,
+        ResponseError.error_type != LAYOUT_DRIFT_ERROR_TYPE,
     ),
 )
 
@@ -63,10 +64,19 @@ async def count_actual_vacancies(session: AsyncSession) -> int:
     ).scalar() or 0
 
 
+class ResponsesToday(NamedTuple):
+    """Счётчики откликов за МСК-день одним запросом."""
+
+    success: int           # все подтверждённые успехи (с письмом + без письма)
+    success_with_letter: int
+    wo_soprovod: int
+    unknown: int
+
+
 async def responses_today(
     session: AsyncSession, start_of_day: datetime
-) -> Tuple[int, int]:
-    """(успешные, outcome_unknown) за период с start_of_day, одним запросом."""
+) -> ResponsesToday:
+    """Подтверждённые успехи (всего и по видам) и outcome_unknown за день."""
     statuses = set(SUCCESS_STATUSES) | {_UNKNOWN_STATUS}
     rows = (
         await session.execute(
@@ -78,30 +88,22 @@ async def responses_today(
             .group_by(AccountVacancy.response_status)
         )
     ).all()
-    success = sum(int(count) for status, count in rows if status in SUCCESS_STATUSES)
-    unknown = sum(int(count) for status, count in rows if status == _UNKNOWN_STATUS)
-    return success, unknown
-
-
-async def wo_soprovod_today(
-    session: AsyncSession, start_of_day: datetime
-) -> int:
-    """Подтверждённые отклики без письма (wo_soprovod) с start_of_day."""
-    return (
-        await session.execute(
-            select(func.count()).select_from(AccountVacancy).where(
-                AccountVacancy.response_date >= start_of_day,
-                AccountVacancy.response_status
-                == ResponseStatus.WO_SOPROVOD.value,
-            )
-        )
-    ).scalar() or 0
+    counts = {status: int(count) for status, count in rows}
+    success_with_letter = counts.get(ResponseStatus.SUCCESS.value, 0)
+    wo_soprovod = counts.get(ResponseStatus.WO_SOPROVOD.value, 0)
+    return ResponsesToday(
+        success=success_with_letter + wo_soprovod,
+        success_with_letter=success_with_letter,
+        wo_soprovod=wo_soprovod,
+        unknown=counts.get(_UNKNOWN_STATUS, 0),
+    )
 
 
 async def errors_since(
     session: AsyncSession, since: datetime, *, error_type: Optional[str] = None
 ) -> int:
-    """Ошибки с since; без error_type — все, кроме outcome_unknown/unconfirmed."""
+    """Ошибки с since; без error_type — все, кроме
+    outcome_unknown/unconfirmed/layout_drift отклика."""
     conditions = [ResponseError.created_at >= since]
     if error_type is None:
         conditions.append(NOT_UNKNOWN_ERROR)
@@ -164,7 +166,8 @@ async def accounts_daily_breakdown(
     """Разбивка по аккаунтам за день тремя запросами (без N+1 на аккаунт).
 
     Возвращает (стейты на сегодня по account_id, счётчики откликов по
-    (account_id, статус), счётчики ошибок по account_id без outcome_unknown/unconfirmed).
+    (account_id, статус), счётчики ошибок по account_id без
+    outcome_unknown/unconfirmed/layout_drift отклика).
     """
     states = {
         int(state.account_id): state
@@ -218,31 +221,30 @@ async def accounts_daily_breakdown(
 class AccountResponses(NamedTuple):
     """Счётчики откликов аккаунта за день из accounts_daily_breakdown."""
 
-    success: int
+    success: int           # все подтверждённые успехи (с письмом + без письма)
+    success_with_letter: int
     unknown: int
     unconfirmed: int
     tests: int
-    # Входит в success, но помечается отдельно от отклика с письмом.
-    wo_soprovod: int = 0
+    wo_soprovod: int
 
 
 def responses_for_account(
     response_counts: Dict[Tuple[int, str], int], account_id: int
 ) -> AccountResponses:
-    """Счётчики (success, unknown, unconfirmed, test_required) для аккаунта."""
-    success = sum(
-        count
-        for (acc, status), count in response_counts.items()
-        if acc == account_id and status in SUCCESS_STATUSES
+    """Счётчики откликов аккаунта: успехи по видам, unknown/unconfirmed/test."""
+    success_with_letter = response_counts.get(
+        (account_id, ResponseStatus.SUCCESS.value), 0
+    )
+    wo_soprovod = response_counts.get(
+        (account_id, ResponseStatus.WO_SOPROVOD.value), 0
     )
     unknown = response_counts.get((account_id, _UNKNOWN_STATUS), 0)
     unconfirmed = response_counts.get((account_id, _UNCONFIRMED_STATUS), 0)
     tests = response_counts.get((account_id, ResponseStatus.TEST_REQUIRED.value), 0)
-    wo_soprovod = response_counts.get(
-        (account_id, ResponseStatus.WO_SOPROVOD.value), 0
-    )
     return AccountResponses(
-        success=success,
+        success=success_with_letter + wo_soprovod,
+        success_with_letter=success_with_letter,
         unknown=unknown,
         unconfirmed=unconfirmed,
         tests=tests,

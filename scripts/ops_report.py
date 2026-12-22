@@ -37,12 +37,7 @@ async def _collect() -> dict:
     async with AsyncSessionLocal() as session:
         accounts_total = await db_stats.count_accounts(session)
         vacancies_actual = await db_stats.count_actual_vacancies(session)
-        responses_success, responses_unknown = await db_stats.responses_today(
-            session, start_of_day
-        )
-        responses_wo_soprovod = await db_stats.wo_soprovod_today(
-            session, start_of_day
-        )
+        responses_today = await db_stats.responses_today(session, start_of_day)
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
         auth_errors_last_hour = await db_stats.errors_since(
             session, hour_ago, error_type=ResponseErrorType.AUTH_REQUIRED.value
@@ -60,9 +55,10 @@ async def _collect() -> dict:
         "accounts_total": accounts_total,
         "vacancies_actual": vacancies_actual,
         "responses_today": {
-            "success": responses_success,
-            "wo_soprovod": responses_wo_soprovod,
-            "unknown": responses_unknown,
+            "success": responses_today.success,
+            "success_with_letter": responses_today.success_with_letter,
+            "wo_soprovod": responses_today.wo_soprovod,
+            "unknown": responses_today.unknown,
         },
         "response_errors_last_hour": errors_last_hour,
         "unconfirmed_today": unconfirmed_today,

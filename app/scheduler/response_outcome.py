@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from app.hh_client.error_types import ResponseErrorType
+from app.hh_client.layout_drift import RESPONSE_LAYOUT_DRIFT_DEFAULT_DETAILS
 from app.hh_client.response_status import (
     SUCCESS_STATUSES,
     ResponseStatus,
@@ -52,7 +53,7 @@ def outcome_effects(
     if status_value == ResponseStatus.LAYOUT_DRIFT.value:
         return OutcomeEffects(
             error_type=ResponseErrorType.LAYOUT_DRIFT.value,
-            error_text=details or "layout_drift: дрейф вёрстки в отклике",
+            error_text=details or RESPONSE_LAYOUT_DRIFT_DEFAULT_DETAILS,
         )
 
     if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:

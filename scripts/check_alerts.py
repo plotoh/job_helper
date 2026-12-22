@@ -61,12 +61,7 @@ async def _collect() -> tuple[list[dict], dict]:
     async with AsyncSessionLocal() as session:
         last_parsing = await db_stats.last_parsing_at(session)
 
-        responses_success, responses_unknown = await db_stats.responses_today(
-            session, start_of_day
-        )
-        responses_wo_soprovod = await db_stats.wo_soprovod_today(
-            session, start_of_day
-        )
+        responses_today = await db_stats.responses_today(session, start_of_day)
 
         errors_last_hour = await db_stats.errors_since(session, hour_ago)
         unconfirmed_today = await db_stats.unconfirmed_count_since(
@@ -91,6 +86,8 @@ async def _collect() -> tuple[list[dict], dict]:
     parsing_age = (
         max(0.0, (now - last_parsing).total_seconds()) if last_parsing else None
     )
+    responses_success = responses_today.success
+    responses_unknown = responses_today.unknown
     layout_drift_events = db_stats.count_layout_drift(parsing_failures)
     layout_drift_selectors = sorted({
         selector or ""
@@ -180,7 +177,10 @@ async def _collect() -> tuple[list[dict], dict]:
             round(parsing_age, 1) if parsing_age is not None else None
         ),
         "responses_today_success": responses_success,
-        "responses_today_wo_soprovod": responses_wo_soprovod,
+        "responses_today_success_with_letter": (
+            responses_today.success_with_letter
+        ),
+        "responses_today_wo_soprovod": responses_today.wo_soprovod,
         "responses_today_unknown": responses_unknown,
         "responses_today_unknown_rate": round(unknown_ratio, 4),
         "response_errors_last_hour": errors_last_hour,

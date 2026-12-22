@@ -6,7 +6,8 @@
 
 network зарезервирован в enum, но в рамках #5 сетевые сбои Playwright не
 выделяются в отдельный тип: транзиентные сбои исполнения пишутся как
-exception (см. docs/OPS.md). layout_drift в #5 пишется только в ParsingLog.
+exception (см. docs/OPS.md). layout_drift пишется в ParsingLog (парсинг)
+и в response_errors (отклик) отдельно от failed/outcome_unknown.
 """
 from enum import Enum
 
