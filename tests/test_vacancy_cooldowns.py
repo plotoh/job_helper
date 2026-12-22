@@ -78,6 +78,9 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
     print('DIAG success lease=', lease.__dict__ if lease else None)
     print('DIAG success vac=', vac.__dict__ if vac else None)
     allowed = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 5, 10, 0, 0))
+    from app.vacancy_claim import _eligible_vacancy_ids_stmt
+    cands = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=_utc(2026,1,5,10,0,0)))).scalars().all())
+    print('DIAG success cands=', cands)
     print('DIAG success allowed=', allowed)
     assert allowed is not None
     assert allowed.hh_id == "v1"
@@ -125,6 +128,9 @@ async def test_failed_cooldown_24h_and_same_msk_day(session, monkeypatch):
     print('DIAG failed vac=', vac.__dict__ if vac else None)
     print('DIAG failed av1=', av1.__dict__ if av1 else None)
     allowed = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 3, 10, 0, 0))
+    from app.vacancy_claim import _eligible_vacancy_ids_stmt
+    cands = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=2, now_utc=_utc(2026,1,3,10,0,0)))).scalars().all())
+    print('DIAG failed cands=', cands)
     print('DIAG failed allowed=', allowed)
     assert allowed is not None
     assert allowed.hh_id == "v1"
@@ -253,9 +259,12 @@ async def test_manual_returned_sets_cooldown_from_decision_and_blocks_same_day(s
     av1 = (await session.execute(select(AccountVacancy).where(AccountVacancy.account_id==1, AccountVacancy.hh_id=='v1'))).scalar_one_or_none()
     print('DIAG manual lease=', lease.__dict__ if lease else None)
     print('DIAG manual av1=', av1.__dict__ if av1 else None)
-    err_row = await session.get(ResponseError, err.id)
-    print('DIAG manual err=', err_row.__dict__ if err_row else None)
+    err_row = (await session.execute(select(ResponseError).where(ResponseError.id == err.id))).scalar_one_or_none()
+    print('DIAG manual err=', {'id': err_row.id, 'resolved_at': err_row.resolved_at, 'resolution': err_row.resolution, 'error_type': err_row.error_type} if err_row else None)
     allowed = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 3, 10, 0, 0))
+    from app.vacancy_claim import _eligible_vacancy_ids_stmt
+    cands = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=_utc(2026,1,3,10,0,0)))).scalars().all())
+    print('DIAG manual cands=', cands)
     print('DIAG manual allowed=', allowed)
     assert allowed is not None
 
