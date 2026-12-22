@@ -171,6 +171,8 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | `ALERT_RESPONSE_LAYOUT_DRIFT_HOURS` | `24` | ошибки отклика с `error_type=layout_drift` за последние N часов (алерт `response_layout_drift`) |
 | (нет порога) | `selector_breaker_open` | любой открытый предохранитель дрейфа (ручной сброс) |
 
+Сброс предохранителя (ручной, с аудитом): `python -m scripts.reset_selector_breaker --subsystem <parsing|response> [--selector <name>|--all] --note "..." --confirm YES` или кнопка в веб-UI (подтверждение + причина). Автосброса нет.
+
 Алерт `auth_required_streak` срабатывает по серии ошибок авторизации и не
 является триггером паузы: пауза авторизации ставится немедленно по первому
 каноническому `auth_required`. Легаси `auth_unknown` включается в ту же серию,
