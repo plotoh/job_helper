@@ -77,16 +77,17 @@ class _FakePage:
 
 def test_build_summary_and_missing():
     results = [
-        check_selectors.CheckResult("list", "list.card", "selector", True, "u", "t"),
-        check_selectors.CheckResult("list", "list.empty", "selector", False, "u", "t"),
+        check_selectors.CheckResult("list", "list.card", "selector", True, "u", "t", subsystem="parsing"),
+        check_selectors.CheckResult("list", "list.empty", "selector", False, "u", "t", subsystem="parsing"),
     ]
     summary = check_selectors._build_summary(results)
     assert summary["total_checks"] == 2
     assert summary["found"] == 1
     assert summary["missing"] == 1
     assert summary["by_state"]["list"] == {"found": 1, "missing": 1, "total": 2}
+    assert summary["by_subsystem"]["parsing"] == {"found": 1, "missing": 1, "total": 2}
     missing = check_selectors._collect_missing(results)
-    assert missing == [{"state": "list", "selector_key": "list.empty", "url": "u", "kind": "selector"}]
+    assert missing == [{"state": "list", "subsystem": "parsing", "selector_key": "list.empty", "url": "u", "kind": "selector"}]
 
 
 def test_select_states_validation():
@@ -136,8 +137,10 @@ def test_run_checks_for_page_read_only_no_click_submit():
     assert {r.selector_key for r in results} >= {"list.card", "list.empty_results"}
     card = next(r for r in results if r.selector_key == "list.card")
     assert card.found is True
+    assert card.subsystem == "parsing"
     empty = next(r for r in results if r.selector_key == "list.empty_results")
     assert empty.found is False
+    assert empty.subsystem == "parsing"
     # JSON-serializable report shape
     payload = {
         "summary": check_selectors._build_summary(results),

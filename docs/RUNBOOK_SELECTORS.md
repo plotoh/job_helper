@@ -50,7 +50,7 @@
 - `--limit N` — максимум карточек/вакансий для проверки (по умолчанию `5`).
 - `--pause-ms N` — пауза после загрузки страницы (по умолчанию `500`), снижает риск rate-limit.
 - `--states ...` — CSV состояний: `list,empty,captcha,detail,respond_button,letter_field,success,already_responded,test_modal,error,archived,guest`.
-- `--dry-run/--no-dry-run` — по умолчанию `true`; режим диагностики всегда read-only.
+- `--dry-run/--no-dry-run` — по умолчанию `true`; режим диагностики всегда read-only (даже при `--no-dry-run` действий записи/отклика нет).
 - `--json` — явный флаг JSON-вывода (JSON и так печатается в stdout).
 - `--cookies-file PATH` — явный путь к Netscape cookies.
 - `--dump-dir PATH` — каталог sanitized дампов (по умолчанию `logs/debug`).
@@ -80,14 +80,19 @@
     "missing": 12,
     "by_state": {
       "list": {"found": 3, "missing": 1, "total": 4}
+    },
+    "by_subsystem": {
+      "parsing": {"found": 10, "missing": 2, "total": 12},
+      "response": {"found": 20, "missing": 10, "total": 30}
     }
   },
   "missing": [
-    {"state": "list", "selector_key": "list.card", "url": "...", "kind": "selector"}
+    {"state": "list", "subsystem": "parsing", "selector_key": "list.card", "url": "...", "kind": "selector"}
   ],
   "checks": [
     {
       "state": "list",
+      "subsystem": "parsing",
       "selector_key": "list.card",
       "kind": "selector",
       "found": true,

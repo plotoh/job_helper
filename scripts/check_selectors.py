@@ -6,7 +6,7 @@
 
 Примеры:
   python -m scripts.check_selectors --search-url "https://hh.ru/search/vacancy?text=Python"
-  python -m scripts.check_selectors --vacancy-url https://hh.ru/vacancy/123456 --states detail,respond
+  python -m scripts.check_selectors --vacancy-url https://hh.ru/vacancy/123456 --states detail,respond_button,letter_field
   python -m scripts.check_selectors --reset-breaker --subsystem parsing --all --note "..." --confirm-reset YES
 
 Флаг --reset-breaker требует явного --confirm-reset YES.
@@ -166,6 +166,23 @@ COMMON_CHECKS: list[tuple[str, str, Any]] = [
 ]
 
 
+STATE_SUBSYSTEM = {
+    "list": "parsing",
+    "empty": "parsing",
+    "captcha": "parsing",
+    "detail": "parsing",
+    "respond_button": "response",
+    "letter_field": "response",
+    "success": "response",
+    "already_responded": "response",
+    "test_modal": "response",
+    "error": "response",
+    "archived": "response",
+    "guest": "response",
+    "common": "common",
+}
+
+
 @dataclass
 class CheckResult:
     state: str
@@ -175,6 +192,7 @@ class CheckResult:
     url: str
     timestamp: str
     detail: str = ""
+    subsystem: str = ""
 
 
 def _now_iso() -> str:
@@ -287,12 +305,12 @@ async def run_checks_for_page(page, url: str, states: list[str]) -> list[CheckRe
     ts = _now_iso()
     for kind, key, value in COMMON_CHECKS:
         found, detail = await _evaluate_check(page, kind, value)
-        results.append(CheckResult(state="common", selector_key=key, kind=kind, found=found, url=url, timestamp=ts, detail=detail))
+        results.append(CheckResult(state="common", selector_key=key, kind=kind, found=found, url=url, timestamp=ts, detail=detail, subsystem=STATE_SUBSYSTEM.get("common", "common")))
 
     for state in states:
         for kind, key, value in STATE_CHECKS.get(state, []):
             found, detail = await _evaluate_check(page, kind, value)
-            results.append(CheckResult(state=state, selector_key=key, kind=kind, found=found, url=url, timestamp=ts, detail=detail))
+            results.append(CheckResult(state=state, selector_key=key, kind=kind, found=found, url=url, timestamp=ts, detail=detail, subsystem=STATE_SUBSYSTEM.get(state, "")))
     return results
 
 
@@ -343,15 +361,21 @@ def _states_for_detail(states: list[str]) -> list[str]:
 
 def _build_summary(results: list[CheckResult]) -> dict[str, Any]:
     by_state: dict[str, dict[str, int]] = {}
+    by_subsystem: dict[str, dict[str, int]] = {}
     for r in results:
         item = by_state.setdefault(r.state, {"found": 0, "missing": 0, "total": 0})
         item["total"] += 1
         item["found" if r.found else "missing"] += 1
+        subsystem = r.subsystem or "unknown"
+        sub = by_subsystem.setdefault(subsystem, {"found": 0, "missing": 0, "total": 0})
+        sub["total"] += 1
+        sub["found" if r.found else "missing"] += 1
     return {
         "total_checks": len(results),
         "found": sum(1 for r in results if r.found),
         "missing": sum(1 for r in results if not r.found),
         "by_state": by_state,
+        "by_subsystem": by_subsystem,
     }
 
 
@@ -359,7 +383,7 @@ def _collect_missing(results: list[CheckResult]) -> list[dict[str, Any]]:
     missing = []
     for r in results:
         if not r.found:
-            missing.append({"state": r.state, "selector_key": r.selector_key, "url": r.url, "kind": r.kind})
+            missing.append({"state": r.state, "subsystem": r.subsystem, "selector_key": r.selector_key, "url": r.url, "kind": r.kind})
     return missing
 
 
@@ -373,7 +397,7 @@ async def _collect_search_page_results(page, search_url: str, states: list[str],
     await _goto(page, search_url, pause_ms)
     page_states = _states_for_search(states)
     results = await run_checks_for_page(page, search_url, page_states)
-    missing = [r for r in results if not r.found and r.state in {"list", "captcha", "empty"}]
+    missing = [r for r in results if not r.found and r.state in {"list", "captcha", "empty", "guest", "archived"}]
     if missing:
         await _safe_dump(page, dump_dir, "search_drift")
 
@@ -414,7 +438,7 @@ async def _collect_detail_results(page, url: str, states: list[str], pause_ms: i
     await _goto(page, url, pause_ms)
     page_states = _states_for_detail(states)
     results = await run_checks_for_page(page, url, page_states)
-    missing = [r for r in results if not r.found and r.state in {"detail", "respond_button"}]
+    missing = [r for r in results if not r.found and r.state in {"detail", "respond_button", "guest", "archived", "letter_field", "error"}]
     if missing:
         await _safe_dump(page, dump_dir, "detail_drift")
     return results
@@ -458,7 +482,7 @@ async def _run_browser_checks(args: argparse.Namespace) -> dict[str, Any]:
                     visited.append(url)
                 except Exception as e:
                     ts = _now_iso()
-                    results.append(CheckResult(state="detail", selector_key="navigation.error", kind="navigation", found=False, url=url, timestamp=ts, detail=type(e).__name__))
+                    results.append(CheckResult(state="detail", selector_key="navigation.error", kind="navigation", found=False, url=url, timestamp=ts, detail=type(e).__name__, subsystem=STATE_SUBSYSTEM.get("detail", "parsing")))
                     await _safe_dump(page, dump_dir, "navigation_error")
         finally:
             await context.close()
@@ -467,7 +491,7 @@ async def _run_browser_checks(args: argparse.Namespace) -> dict[str, Any]:
     report = {
         "ok": True,
         "mode": "read_only",
-        "dry_run": bool(args.dry_run),
+        "dry_run": True,  # диагностический режим всегда read-only
         "timestamp": _now_iso(),
         "visited_urls": visited,
         "states": states,
