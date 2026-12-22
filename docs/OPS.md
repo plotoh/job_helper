@@ -128,6 +128,7 @@ LOG_MAX_TOTAL_BYTES=1073741824
 | `hhparser_last_parsing_age_seconds` | сколько секунд назад завершался парсинг (`-1` — не было) |
 | `hhparser_parsing_layout_drift_today` | failed-записи парсинга с `error_type=layout_drift` за МСК-день |
 | `hhparser_response_layout_drift_today` | ошибки отклика с `error_type=layout_drift` за МСК-день |
+| `hhparser_selector_breaker_open` | количество открытых предохранителей дрейфа (parsing/response) |
 | `hhparser_parsing_failures_today{error_type,selector}` | failed-записи парсинга за МСК-день в разрезе типа и селектора |
 
 Снимок в JSON (включая размер `LOGS_DIR`):
@@ -168,6 +169,7 @@ docker compose --profile ops run --rm ops python -m scripts.ops_report
 | `ALERT_UNKNOWN_MIN_TOTAL` | `5` | минимум успешных + `outcome_unknown` для алерта доли |
 | `ALERT_LAYOUT_DRIFT_HOURS` | `24` | failed-записи парсинга с `error_type=layout_drift` за последние N часов |
 | `ALERT_RESPONSE_LAYOUT_DRIFT_HOURS` | `24` | ошибки отклика с `error_type=layout_drift` за последние N часов (алерт `response_layout_drift`) |
+| (нет порога) | `selector_breaker_open` | любой открытый предохранитель дрейфа (ручной сброс) |
 
 Алерт `auth_required_streak` срабатывает по серии ошибок авторизации и не
 является триггером паузы: пауза авторизации ставится немедленно по первому

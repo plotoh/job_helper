@@ -83,6 +83,8 @@ async def _collect() -> tuple[list[dict], dict]:
             session, now - timedelta(hours=RESPONSE_LAYOUT_DRIFT_HOURS)
         )
 
+        selector_breakers_open = await db_stats.open_selector_breakers(session)
+
     parsing_age = (
         max(0.0, (now - last_parsing).total_seconds()) if last_parsing else None
     )
@@ -129,6 +131,19 @@ async def _collect() -> tuple[list[dict], dict]:
                 f"Дрейф вёрстки в откликах: {response_layout_drift_events} "
                 f"записей за {RESPONSE_LAYOUT_DRIFT_HOURS:g} ч — проверьте "
                 "селекторы отклика"
+            ),
+        })
+
+
+    if selector_breakers_open:
+        labels = ", ".join(
+            f"{b['subsystem']}:{b['selector']}" for b in selector_breakers_open
+        )
+        alerts.append({
+            "code": "selector_breaker_open",
+            "message": (
+                f"Открыт предохранитель дрейфа: {labels}. "
+                "Автосброса нет, нужен ручной сброс после проверки."
             ),
         })
 
@@ -189,6 +204,7 @@ async def _collect() -> tuple[list[dict], dict]:
         "parsing_layout_drift_events": layout_drift_events,
         "parsing_layout_drift_selectors": layout_drift_selectors,
         "response_layout_drift_events": response_layout_drift_events,
+        "selector_breaker_open": selector_breakers_open,
     }
     return alerts, metrics
 

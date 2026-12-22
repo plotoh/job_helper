@@ -46,6 +46,16 @@
 <h1>📊 HH Parser Dashboard</h1>
 <div class="card stats" id="stats">
     <div class="stat-item"><strong>Вакансий:</strong> <span id="vacancy-count">0</span></div>
+    <div class="stat-item" id="breaker-indicator" style="display:none;"><strong>Предохранитель:</strong> <span id="breaker-status"></span></div>
+    <div class="stat-item" id="breaker-reset-box" style="display:none;">
+      <label>Подсистема:
+        <select id="breaker-subsystem"><option value="parsing">parsing</option><option value="response">response</option></select>
+      </label>
+      <label>Селектор: <input id="breaker-selector" placeholder="(пусто = все)" style="width:180px;"></label>
+      <label>Причина: <input id="breaker-note" placeholder="что исправлено" style="width:220px;"></label>
+      <label><input type="checkbox" id="breaker-confirm"> подтверждаю ручной сброс</label>
+      <button onclick="resetBreaker()">Сбросить предохранитель</button>
+    </div>
     <div class="stat-item"><strong>Актуальных:</strong> <span id="vacancy-actual">0</span></div>
     <div class="stat-item"><strong>Аккаунтов:</strong> <span id="accounts-count">0</span></div>
     <div class="stat-item"><strong>Откликов сегодня:</strong> <span id="responses-today">0</span></div>
@@ -218,6 +228,25 @@
             .catch(err => alert('Ошибка: ' + err));
     }
 
+    async function resetBreaker() {
+        const confirm = document.getElementById('breaker-confirm').checked;
+        const note = document.getElementById('breaker-note').value.trim();
+        const subsystem = document.getElementById('breaker-subsystem').value;
+        const selector = document.getElementById('breaker-selector').value.trim() || null;
+        if (!confirm) { alert('Нужно подтверждение сброса'); return; }
+        if (!note) { alert('Укажите причину/комментарий'); return; }
+        const resp = await fetch('/api/selector-breaker/reset', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({subsystem, selector, note, confirm: true, reset_by: 'web-ui'})
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) { alert('Ошибка: ' + (data.detail || resp.status)); return; }
+        alert('Сброшено: ' + (data.reset_count || 0));
+        document.getElementById('breaker-confirm').checked = false;
+        refreshData();
+    }
+
     // --- Автообновление данных ---
     function refreshData() {
         fetch('/api/stats')
@@ -226,6 +255,23 @@
                 document.getElementById('vacancy-count').textContent = data.vacancies_total;
                 document.getElementById('vacancy-actual').textContent = data.vacancies_actual;
                 document.getElementById('accounts-count').textContent = data.accounts_total;
+                const breakers = data.selector_breaker_open || [];
+                const breakerEl = document.getElementById('breaker-indicator');
+                const breakerStatus = document.getElementById('breaker-status');
+                const resetBox = document.getElementById('breaker-reset-box');
+                if (breakers.length > 0) {
+                    breakerEl.style.display = '';
+                    breakerStatus.textContent = 'OPEN (' + breakers.map(b => b.subsystem + ':' + b.selector).join(', ') + ')';
+                    breakerStatus.style.color = '#b00020';
+                    breakerStatus.style.fontWeight = 'bold';
+                    resetBox.style.display = '';
+                } else {
+                    breakerEl.style.display = '';
+                    breakerStatus.textContent = 'OK';
+                    breakerStatus.style.color = '#1b7f3a';
+                    breakerStatus.style.fontWeight = 'normal';
+                    resetBox.style.display = 'none';
+                }
                 document.getElementById('responses-today').textContent = data.responses_today;
                 document.getElementById('unknown-today').textContent = data.unknown_today ?? 0;
                 document.getElementById('unconfirmed-today').textContent = data.unconfirmed_today ?? 0;
