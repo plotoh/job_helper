@@ -69,3 +69,23 @@ def test_unconfirmed_spends_quota_not_used_count():
     assert effects.increment_done is True
     assert effects.increment_used is False
     assert effects.error_type == "unconfirmed"
+
+
+def test_wo_soprovod_is_confirmed_success_status():
+    assert ResponseStatus.WO_SOPROVOD.value in SUCCESS_STATUSES
+    assert ResponseStatus.WO_SOPROVOD.value != ResponseStatus.SUCCESS.value
+    effects = outcome_effects(ResponseStatus.WO_SOPROVOD.value)
+    assert effects.increment_done is True
+    assert effects.increment_used is True
+    assert effects.error_type is None
+
+
+def test_layout_drift_is_not_attempt_and_keeps_quota():
+    effects = outcome_effects(
+        ResponseStatus.LAYOUT_DRIFT.value, details="кнопка отклика не найдена"
+    )
+    assert effects.increment_done is False
+    assert effects.increment_used is False
+    assert effects.deactivate_vacancy is False
+    assert effects.error_type == "layout_drift"
+    assert "кнопка отклика не найдена" in (effects.error_text or "")

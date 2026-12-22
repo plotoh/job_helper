@@ -26,6 +26,8 @@ class OutcomeEffects:
 def outcome_effects(
     status_value: str,
     raw_status: Optional[str] = None,
+    *,
+    details: Optional[str] = None,
 ) -> OutcomeEffects:
     """Какие записи сделать в транзакции результата отклика.
 
@@ -39,9 +41,19 @@ def outcome_effects(
     через mark_responded(status='unconfirmed') и NOT EXISTS по любому
     аккаунту с response_status='unconfirmed' в
     VacancyRepository.get_random_unresponded.
+
+    layout_drift: не попытка аккаунта — не трогаем used_count и дневной
+    лимит, пишем отдельную ошибку с error_type="layout_drift"; статус
+    не терминальный, поэтому вакансия остаётся доступной в пуле.
     """
     if status_value in SUCCESS_STATUSES:
         return OutcomeEffects(increment_used=True, increment_done=True)
+
+    if status_value == ResponseStatus.LAYOUT_DRIFT.value:
+        return OutcomeEffects(
+            error_type=ResponseErrorType.LAYOUT_DRIFT.value,
+            error_text=details or "layout_drift: дрейф вёрстки в отклике",
+        )
 
     if status_value == ResponseStatus.OUTCOME_UNKNOWN.value:
         return OutcomeEffects(

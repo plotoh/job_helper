@@ -128,6 +128,83 @@ async def test_do_response_writes_single_final_status(
     assert final_calls[0].kwargs["commit"] is False
 
 
+async def test_layout_drift_records_error_without_quota_or_used_count(
+    worker, mocker, fake_session
+):
+    """layout_drift: response_errors с error_type, без done_count/used_count."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(
+            status=ResponseStatus.LAYOUT_DRIFT,
+            error_type="layout_drift",
+            details="дрейф вёрстки: кнопка отклика не найдена",
+        )
+    )
+
+    await worker._do_response(10, date.today())
+
+    state_repo.increment_done.assert_not_called()
+    vac_repo.increment_used_count.assert_not_called()
+    err_repo.add.assert_awaited_once()
+    assert err_repo.add.await_args.kwargs["error_type"] == "layout_drift"
+    last = vac_repo.mark_responded.await_args
+    assert last.kwargs["status"] == ResponseStatus.LAYOUT_DRIFT.value
+
+
+async def test_wo_soprovod_is_marked_separately_from_success(
+    worker, mocker, fake_session
+):
+    """wo_soprovod — подтверждённый успех, но статус отдельный от success."""
+    vacancy = mocker.Mock(
+        hh_id="123", url="https://hh.ru/vacancy/123", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+    state_repo.increment_done.return_value = 1
+
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+    mocker.patch.object(worker, "_log_response", AsyncMock())
+    worker.response_service.respond_to_vacancy = AsyncMock(
+        return_value=ResponseResult(status=ResponseStatus.WO_SOPROVOD)
+    )
+
+    await worker._do_response(10, date.today())
+
+    state_repo.increment_done.assert_awaited_once()
+    vac_repo.increment_used_count.assert_awaited_once()
+    err_repo.add.assert_not_called()
+    last = vac_repo.mark_responded.await_args
+    assert last.kwargs["status"] == ResponseStatus.WO_SOPROVOD.value
+    assert last.kwargs["status"] != ResponseStatus.SUCCESS.value
+
+
 async def test_exception_retries_vacancy_until_limit(worker, mocker, fake_session):
     """Exception из Playwright → pending (retry), а не терминальный failed."""
     vacancy = mocker.Mock(

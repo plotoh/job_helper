@@ -198,6 +198,9 @@ def _patch_fast_response_timeouts(monkeypatch):
         "app.hh_client.hh_response.POST_CLICK_WAIT_SECONDS", 0.2
     )
     monkeypatch.setattr(
+        "app.hh_client.hh_response.PRE_RESPONSE_WAIT_SECONDS", 0.2
+    )
+    monkeypatch.setattr(
         "app.hh_client.hh_response.POLL_INTERVAL_SECONDS", 0.05
     )
     monkeypatch.setattr(
@@ -522,6 +525,7 @@ async def test_response_service_statuses(
     "fixture_name,expected_status",
     [
         ("success", ResponseStatus.SUCCESS),
+        ("success_without_letter", ResponseStatus.WO_SOPROVOD),
         ("letter_field", ResponseStatus.SUCCESS),
         ("already_responded", ResponseStatus.ALREADY_RESPONDED),
         ("test_modal", ResponseStatus.TEST_REQUIRED),
@@ -610,6 +614,41 @@ async def test_response_service_confirmed_success_branch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "reload_fixtures,expected_status",
+    [
+        (["success_without_letter"], ResponseStatus.WO_SOPROVOD),
+        (["already_responded"], ResponseStatus.WO_SOPROVOD),
+    ],
+)
+async def test_response_service_confirmed_wo_soprovod_branch(
+    browser, service, monkeypatch, tmp_path, reload_fixtures, expected_status
+):
+    """Явное подтверждение hh.ru без письма: wo_soprovod после reload."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    _patch_fast_response_timeouts(monkeypatch)
+    respond_selector = 'button[data-qa="vacancy-response-link-top"]'
+
+    async with FixtureContext(
+        browser,
+        "response_button",
+        click_fixtures={respond_selector: "success_without_letter"},
+        reload_fixtures=reload_fixtures,
+    ) as context:
+        result = await service.respond_to_vacancy(
+            "https://hh.ru/vacancy/1", "resume-1", "Тест", context
+        )
+        reloads = context.page.reload_count if context.page is not None else 0
+
+    assert result.status == expected_status
+    assert result.status != ResponseStatus.SUCCESS
+    assert reloads == 1
+    assert result.screenshot is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "submit_fixture,reload_fixtures,expected_status",
     [
         ("success", ["success"], ResponseStatus.SUCCESS),
@@ -619,6 +658,7 @@ async def test_response_service_confirmed_success_branch(
         (None, ["error"], ResponseStatus.FAILED),
         (None, ["response_button"], ResponseStatus.UNCONFIRMED),
         ("error", [], ResponseStatus.FAILED),
+        ("success_without_letter", [], ResponseStatus.FAILED),
     ],
 )
 async def test_response_service_letter_field_branch(
@@ -690,7 +730,7 @@ async def test_response_service_letter_field_branch(
             "letter_field",
             None,
             ["already_responded"],
-            ResponseStatus.ALREADY_RESPONDED,
+            ResponseStatus.UNCONFIRMED,
             True,
         ),
         (
@@ -711,7 +751,7 @@ async def test_response_service_letter_field_branch(
             "attach_no_field",
             None,
             ["success"],
-            ResponseStatus.WO_SOPROVOD,
+            ResponseStatus.FAILED,
             False,
         ),
     ],
@@ -727,7 +767,7 @@ async def test_response_service_attach_branch(
     expected_status,
     expect_reload,
 ):
-    """Ветка attach: WO_SOPROVOD без переклассификации, остальные — через reload."""
+    """Ветка attach: провал прикладывания — FAILED, успех/неопределённость — reload."""
     from app.config import settings
 
     monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
@@ -791,6 +831,107 @@ async def test_post_click_state_detection_letter_popup_and_error_notification(
     async with fixture_page(browser, "error_notification") as page:
         state = await detect_post_click_state(service, page)
         assert state == ("error", None)
+
+
+@pytest.mark.asyncio
+async def test_response_service_layout_drift_returns_error_type_and_dump(
+    browser, service, monkeypatch, tmp_path
+):
+    """Селектор кнопки отклика не найден → layout_drift с дампом, не failed."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    _patch_fast_response_timeouts(monkeypatch)
+
+    async with FixtureContext(browser, "response_layout_drift") as context:
+        result = await service.respond_to_vacancy(
+            "https://hh.ru/vacancy/1", "resume-1", "Тест", context
+        )
+        reloads = context.page.reload_count if context.page is not None else 0
+
+    assert result.status == ResponseStatus.LAYOUT_DRIFT
+    assert result.error_type == LAYOUT_DRIFT_ERROR_TYPE
+    assert result.status != ResponseStatus.FAILED
+    assert result.screenshot is not None
+    assert reloads == 0
+
+
+@pytest.mark.asyncio
+async def test_response_layout_drift_through_worker_records_error_without_limits(
+    browser, mocker, monkeypatch, tmp_path
+):
+    """layout_drift в отклике: response_errors, без done_count/used_count."""
+    from datetime import date
+
+    from app.config import settings
+    from app.scheduler.account_worker import AccountWorker
+
+    class _FakeSession:
+        def __init__(self, mock):
+            self.mock = mock
+
+        async def __aenter__(self):
+            return self.mock
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(settings, "LOGS_DIR", str(tmp_path))
+    _patch_fast_response_timeouts(monkeypatch)
+    session = mocker.AsyncMock()
+    monkeypatch.setattr(
+        "app.scheduler.account_worker.AsyncSessionLocal",
+        lambda: _FakeSession(session),
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.setup_account_logger",
+        return_value=mocker.Mock(),
+    )
+    mocker.patch.object(AccountWorker, "_apply_settings")
+
+    account = mocker.Mock()
+    account.id = 1
+    account.resume_id = "resume-1"
+    account.tg_username = "user"
+    account.is_enabled = True
+    vacancy = mocker.Mock(
+        hh_id="1", url="https://hh.ru/vacancy/1", title="Python Developer"
+    )
+    vac_repo = mocker.AsyncMock()
+    vac_repo.get_random_unresponded.return_value = vacancy
+    err_repo = mocker.AsyncMock()
+    state_repo = mocker.AsyncMock()
+    mocker.patch(
+        "app.scheduler.account_worker.VacancyRepository", return_value=vac_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.ResponseErrorRepository", return_value=err_repo
+    )
+    mocker.patch(
+        "app.scheduler.account_worker.AccountStateRepository", return_value=state_repo
+    )
+
+    async with FixtureContext(browser, "response_layout_drift") as context:
+        worker = AccountWorker(
+            account=account,
+            browser_context=context,
+            template="Hello {vacancy_name}",
+        )
+        worker.cfg = {"include_junior": True, "include_senior": True}
+        worker.cookie_file = tmp_path / "user.txt"
+        mocker.patch.object(worker, "_log_response", mocker.AsyncMock())
+
+        await worker._do_response(10, date.today())
+
+    state_repo.increment_done.assert_not_called()
+    vac_repo.increment_used_count.assert_not_called()
+    err_repo.add.assert_awaited_once()
+    assert err_repo.add.await_args.kwargs["error_type"] == LAYOUT_DRIFT_ERROR_TYPE
+    final = [
+        call for call in vac_repo.mark_responded.await_args_list
+        if call.kwargs.get("status") != "pending"
+    ]
+    assert final[-1].kwargs["status"] == ResponseStatus.LAYOUT_DRIFT.value
 
 
 @pytest.mark.asyncio

@@ -102,6 +102,25 @@ SUCCESS_TEXT_PATTERNS: tuple[str, ...] = (
     r'отклик успешно отправлен',
 )
 
+# Явное подтверждение hh.ru, что письмо ушло вместе с откликом.
+LETTER_SENT_SELECTORS: SelectorList = [
+    '[data-qa="cover-letter-after-send"]',
+]
+LETTER_SENT_TEXT_PATTERNS: tuple[str, ...] = (
+    r'сопроводительное письмо отправлено',
+)
+
+# Явное подтверждение hh.ru, что отклик ушёл без сопроводительного письма.
+RESPONSE_WITHOUT_LETTER_SELECTORS: SelectorList = [
+    '[data-qa="vacancy-response-success-without-letter"]',
+    '[data-qa="vacancy-response-success-no-letter"]',
+]
+RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS: tuple[str, ...] = (
+    r'отклик отправлен без сопроводительного письма',
+    r'отклик ушёл без сопроводительного письма',
+    r'отклик без сопроводительного письма',
+)
+
 ERROR_NOTIFICATION_SELECTORS: SelectorList = [
     '[data-qa="vacancy-response-error-notification"]',
     'div[data-qa="vacancy-response-error"]',
@@ -174,6 +193,10 @@ __all__ = [
     "SUBMIT_POPUP_SELECTORS",
     "SUCCESS_SELECTORS",
     "SUCCESS_TEXT_PATTERNS",
+    "LETTER_SENT_SELECTORS",
+    "LETTER_SENT_TEXT_PATTERNS",
+    "RESPONSE_WITHOUT_LETTER_SELECTORS",
+    "RESPONSE_WITHOUT_LETTER_TEXT_PATTERNS",
     "ERROR_NOTIFICATION_SELECTORS",
     "ALREADY_RESPONDED_SELECTORS",
     "ALREADY_RESPONDED_TEXT_PATTERNS",
