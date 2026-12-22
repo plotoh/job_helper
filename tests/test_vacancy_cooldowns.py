@@ -75,25 +75,25 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
         assert blocked is None
 
     # after 72h - available again (cooldown elapsed)
-    async with maker() as s2:
-        from sqlalchemy import or_, select, update
-        now_utc = _utc(2026, 1, 5, 10, 0, 1)
-        row = (await s2.execute(select(VacancyLease).where(VacancyLease.hh_id == 'v1'))).scalar_one()
-        print('DIAG row', row.manual_review, row.next_attempt_at, row.claim_lease_until, row.confirmed_success_count)
-        stmt = (
-            update(VacancyLease)
-            .where(VacancyLease.hh_id == 'v1')
-            .where(VacancyLease.manual_review.is_(False))
-            .where(or_(VacancyLease.next_attempt_at.is_(None), VacancyLease.next_attempt_at <= now_utc))
-            .where(or_(VacancyLease.claim_lease_until.is_(None), VacancyLease.claim_lease_until <= now_utc))
-            .values(claimed_by_account_id=1)
-            .returning(VacancyLease.hh_id)
-        )
-        got = (await s2.execute(stmt)).scalar_one_or_none()
-        print('DIAG manual update got=', got)
-        await s2.rollback()
     async with maker() as s3:
-        allowed = await select_and_claim(s3, account_id=1, now=_utc(2026, 1, 5, 10, 0, 1))
+        from app.vacancy_claim import (
+            _as_utc_naive,
+            _eligible_vacancy_ids_stmt,
+            _remaining_limit,
+            _resolve_primary,
+            _today_msk,
+            release_expired_claims,
+        )
+        now = _utc(2026, 1, 5, 10, 0, 1)
+        now_utc = _as_utc_naive(now)
+        await release_expired_claims(s3, now=now_utc, commit=False)
+        today_msk = _today_msk(now_utc)
+        ok, rem = await _remaining_limit(s3, 1, today_msk)
+        primary = await _resolve_primary(s3)
+        is_primary = primary is not None and primary.id == 1
+        cands = list((await s3.execute(_eligible_vacancy_ids_stmt(account_id=1, now_utc=now_utc).limit(100))).scalars().all())
+        print('DIAG ok/rem=', ok, rem, 'primary=', primary.id if primary else None, 'is_primary=', is_primary, 'cands=', cands)
+        allowed = await select_and_claim(s3, account_id=1, now=now)
         print('DIAG allowed=', allowed)
         assert allowed is not None
         assert allowed.hh_id == "v1"
