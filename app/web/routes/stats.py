@@ -51,9 +51,7 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
     for acc in accounts:
         acc_id = int(acc.id)  # legacy Column-модель: id типизирован как Column[int]
         state = states.get(acc_id)
-        resp_acc, unknown_acc, unconfirmed_acc, tests_acc = (
-            db_stats.responses_for_account(response_counts, acc_id)
-        )
+        resp_acc = db_stats.responses_for_account(response_counts, acc_id)
         accounts_data.append({
             "id": acc.id,
             "username": acc.tg_username,
@@ -67,10 +65,10 @@ async def api_stats(session: AsyncSession = Depends(get_session)):
                 if state and state.pause_until else None
             ),
             "manual_override": bool(state.manual_override) if state else False,
-            "responses_today": resp_acc,
-            "unknown_today": unknown_acc,
-            "unconfirmed_today": unconfirmed_acc,
-            "tests_today": tests_acc,
+            "responses_today": resp_acc.success,
+            "unknown_today": resp_acc.unknown,
+            "unconfirmed_today": resp_acc.unconfirmed,
+            "tests_today": resp_acc.tests,
             "errors_today": error_counts.get(acc_id, 0),
         })
 

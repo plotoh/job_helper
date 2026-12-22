@@ -5,7 +5,7 @@
 (например, фильтр outcome_unknown). Теперь единый источник.
 """
 from datetime import date, datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -200,10 +200,19 @@ async def accounts_daily_breakdown(
     return states, response_counts, error_counts
 
 
+class AccountResponses(NamedTuple):
+    """Счётчики откликов аккаунта за день из accounts_daily_breakdown."""
+
+    success: int
+    unknown: int
+    unconfirmed: int
+    tests: int
+
+
 def responses_for_account(
     response_counts: Dict[Tuple[int, str], int], account_id: int
-) -> Tuple[int, int, int, int]:
-    """(success, unknown, unconfirmed, test_required) для аккаунта из разбивки."""
+) -> AccountResponses:
+    """Счётчики (success, unknown, unconfirmed, test_required) для аккаунта."""
     success = sum(
         count
         for (acc, status), count in response_counts.items()
@@ -212,7 +221,12 @@ def responses_for_account(
     unknown = response_counts.get((account_id, _UNKNOWN_STATUS), 0)
     unconfirmed = response_counts.get((account_id, _UNCONFIRMED_STATUS), 0)
     tests = response_counts.get((account_id, ResponseStatus.TEST_REQUIRED.value), 0)
-    return success, unknown, unconfirmed, tests
+    return AccountResponses(
+        success=success,
+        unknown=unknown,
+        unconfirmed=unconfirmed,
+        tests=tests,
+    )
 
 
 async def unconfirmed_count_since(
