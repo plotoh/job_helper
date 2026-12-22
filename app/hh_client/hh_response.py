@@ -131,14 +131,11 @@ class HHResponseService(IResponseService):
         return await page_utils.safe_click(locator, label, timeout=timeout)
 
     async def _dump_page_debug(self, page, tag: str):
-        if hasattr(debug_dump, "last_dump_result"):
-            debug_dump.last_dump_result = None
-        screenshot_path = await debug_dump.dump_page_debug(page, tag, screenshot=True)
-        if screenshot_path:
-            self._last_debug_screenshot = screenshot_path
-        dump_result = getattr(debug_dump, "last_dump_result", None)
-        if dump_result is not None and getattr(dump_result, "artifacts", None):
-            self._last_artifacts = list(dump_result.artifacts)
+        result = await debug_dump.dump_page_debug_result(page, tag, screenshot=True)
+        if result.screenshot_path:
+            self._last_debug_screenshot = result.screenshot_path
+        if result.artifacts:
+            self._last_artifacts = list(result.artifacts)
 
     # ---------- Детекторы ----------
 

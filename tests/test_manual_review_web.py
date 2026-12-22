@@ -87,3 +87,40 @@ async def test_manual_review_actions(client, web_factory):
     # already resolved
     resp2 = client.post("/api/manual-review/1/sent")
     assert resp2.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_manual_review_sent_and_close_actions(client, web_factory):
+    await _seed(web_factory)
+    resp = client.post("/api/manual-review/1/sent")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["resolution"] == "manual_sent"
+
+    # closed on a separate record
+    async with web_factory() as session:
+        session.add(Vacancy(hh_id="124", title="Vac2", url="https://hh.ru/vacancy/124"))
+        await session.flush()
+        session.add(
+            AccountVacancy(
+                account_id=1,
+                hh_id="124",
+                responded=False,
+                response_status="unconfirmed",
+                response_date=utc_now_naive(),
+            )
+        )
+        session.add(
+            ResponseError(
+                account_id=1,
+                vacancy_id="124",
+                error_text="unconfirmed",
+                error_type="unconfirmed",
+            )
+        )
+        await session.commit()
+
+    resp2 = client.post("/api/manual-review/2/close")
+    assert resp2.status_code == 200
+    assert resp2.json()["resolution"] == "manual_closed"

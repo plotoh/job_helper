@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.db.models import ResponseError
 from app.db.repositories.response_error_repo import ResponseErrorRepository
 from app.manual_review import apply_manual_closed, apply_manual_returned, apply_manual_sent
 from app.web.deps import get_session
@@ -19,7 +20,7 @@ def _safe_artifact_path(raw: str) -> Path:
     path = Path(raw)
     logs_dir = Path(settings.LOGS_DIR).resolve()
     resolved = path.resolve()
-    if not str(resolved).startswith(str(logs_dir)):
+    if not resolved.is_relative_to(logs_dir):
         raise HTTPException(404, "Artifact not found")
     if not resolved.exists() or not resolved.is_file():
         raise HTTPException(404, "Artifact not found")
@@ -44,10 +45,10 @@ async def api_manual_review_artifact(
     path: str,
     session: AsyncSession = Depends(get_session),
 ):
-    row = await session.get(__import__("app.db.models", fromlist=["ResponseError"]).ResponseError, error_id)
+    row = await session.get(ResponseError, error_id)
     if row is None or row.error_type != "unconfirmed":
         raise HTTPException(404, "Not found")
-    artifacts = row.artifacts_json or []
+    artifacts: list[str] = list(row.artifacts_json or [])
     if path not in artifacts:
         raise HTTPException(404, "Artifact not found")
     resolved = _safe_artifact_path(path)

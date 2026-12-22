@@ -454,8 +454,8 @@ async def test_verify_and_dump_saves_screenshot_on_unconfirmed(mocker):
     )
     dump = mocker.patch.object(
         debug_dump,
-        "dump_page_debug",
-        AsyncMock(return_value="logs/debug/shot.png"),
+        "dump_page_debug_result",
+        AsyncMock(return_value=debug_dump.DebugDumpResult(screenshot_path="logs/debug/shot.png", artifacts=["logs/debug/shot.png"])),
     )
 
     result = await service._verify_and_dump(page, "unconfirmed_after_click")
@@ -475,7 +475,7 @@ async def test_verify_and_dump_does_not_dump_confirmed_outcome(mocker):
         "_verify_post_click_outcome",
         AsyncMock(return_value=ResponseStatus.SUCCESS),
     )
-    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+    dump = mocker.patch.object(debug_dump, "dump_page_debug_result", AsyncMock(return_value=debug_dump.DebugDumpResult()))
 
     result = await service._verify_and_dump(page, "success_not_verified")
 
@@ -493,7 +493,7 @@ async def test_verify_and_dump_keeps_confirmed_success_over_already(mocker):
         "_verify_post_click_outcome",
         AsyncMock(return_value=ResponseStatus.ALREADY_RESPONDED),
     )
-    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+    dump = mocker.patch.object(debug_dump, "dump_page_debug_result", AsyncMock(return_value=debug_dump.DebugDumpResult()))
 
     confirmed = await service._verify_and_dump(
         page, "success_not_verified",
@@ -517,7 +517,7 @@ async def test_verify_and_dump_keeps_confirmed_wo_soprovod_over_already(mocker):
         "_verify_post_click_outcome",
         AsyncMock(return_value=ResponseStatus.ALREADY_RESPONDED),
     )
-    dump = mocker.patch.object(debug_dump, "dump_page_debug", AsyncMock())
+    dump = mocker.patch.object(debug_dump, "dump_page_debug_result", AsyncMock(return_value=debug_dump.DebugDumpResult()))
 
     result = await service._verify_and_dump(
         page,
@@ -564,7 +564,9 @@ async def test_verify_and_dump_preserves_outcome_semantics(
         AsyncMock(return_value=verified_status),
     )
     dump = mocker.patch.object(
-        debug_dump, "dump_page_debug", AsyncMock(return_value="logs/debug/a.png")
+        debug_dump,
+        "dump_page_debug_result",
+        AsyncMock(return_value=debug_dump.DebugDumpResult(screenshot_path="logs/debug/a.png", artifacts=["logs/debug/a.png"])),
     )
 
     result = await service._verify_and_dump(
@@ -675,8 +677,8 @@ async def test_attach_and_verify_reload_policy(
     )
     dump = mocker.patch.object(
         debug_dump,
-        "dump_page_debug",
-        AsyncMock(return_value="logs/debug/attach.png"),
+        "dump_page_debug_result",
+        AsyncMock(return_value=debug_dump.DebugDumpResult(screenshot_path="logs/debug/attach.png", artifacts=["logs/debug/attach.png"])),
     )
 
     result = await service._attach_and_verify(page, "Письмо")

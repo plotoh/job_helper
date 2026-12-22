@@ -37,7 +37,7 @@ def _msk_day_end_utc_naive(moment_utc_naive: datetime) -> datetime:
 
 
 def _cooldown_for_return(now_utc: datetime) -> datetime:
-    # 24 часа И запрет того же календарного дня МСК от момента решения.
+    # 24 часа и запрет того же календарного дня МСК от момента решения.
     return max(now_utc + timedelta(hours=24), _msk_day_end_utc_naive(now_utc))
 
 
@@ -153,9 +153,9 @@ async def get_protected_unconfirmed_artifact_paths(
     *,
     now_utc: Optional[datetime] = None,
 ) -> set[str]:
-    """???? ?????????? unconfirmed, ??????? ?????? ??????? ??????????.
+    """Пути артефактов unconfirmed, которые нельзя удалять ретеншеном.
 
-    ???????: ?? ??????? ?????? ? ??? 7 ???? ????? ???????.
+    Правило: до разбора всегда, после разбора — ещё 7 дней.
     """
     now_utc = now_utc or utc_now_naive()
     repo = ResponseErrorRepository(session)
@@ -166,7 +166,7 @@ async def get_protected_unconfirmed_artifact_paths(
         if resolved_at is not None:
             if resolved_at + timedelta(days=UNCONFIRMED_ARTIFACT_RETENTION_DAYS) <= now_utc:
                 continue
-        # unresolved or within 7 days after resolution
+        # Не разрешённые: защищаем всегда. Разрешённые — ещё 7 дней после разбора.
         for raw in row.get("artifacts_json") or []:
             if isinstance(raw, str) and raw:
                 protected.add(raw)

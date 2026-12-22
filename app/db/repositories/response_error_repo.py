@@ -133,19 +133,30 @@ class ResponseErrorRepository:
         resolved_at=None,
         commit: bool = True,
     ) -> Optional[ResponseError]:
-        row = await self.session.get(ResponseError, error_id)
-        if row is None or row.error_type != "unconfirmed" or row.resolved_at is not None:
+        resolved_at = resolved_at or utcnow()
+        stmt = (
+            update(ResponseError)
+            .where(ResponseError.id == error_id)
+            .where(ResponseError.error_type == "unconfirmed")
+            .where(ResponseError.resolved_at.is_(None))
+            .values(
+                resolved_at=resolved_at,
+                resolution=resolution,
+                resolution_note=resolution_note,
+                reported=True,
+                reported_at=resolved_at,
+            )
+            .returning(ResponseError.id)
+        )
+        result = await self.session.execute(stmt)
+        resolved_id = result.scalar_one_or_none()
+        if resolved_id is None:
             return None
-        row.resolved_at = resolved_at or utcnow()
-        row.resolution = resolution
-        row.resolution_note = resolution_note
-        row.reported = True
-        row.reported_at = resolved_at or utcnow()
         if commit:
             await self.session.commit()
         else:
             await self.session.flush()
-        return row
+        return await self.session.get(ResponseError, resolved_id)
 
     async def list_unconfirmed_artifacts_for_retention(self) -> list[dict]:
         stmt = select(
