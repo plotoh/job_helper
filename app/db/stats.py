@@ -213,12 +213,10 @@ def responses_for_account(
 async def unconfirmed_count_since(
     session: AsyncSession, since: datetime
 ) -> int:
-    """Количество unconfirmed откликов с since (отдельная метрика, не входит в алерт доли ошибок)."""
-    return (
-        await session.execute(
-            select(func.count(ResponseError.id)).where(
-                ResponseError.created_at >= since,
-                ResponseError.error_type == "unconfirmed",
-            )
-        )
-    ).scalar() or 0
+    """Глобальный счётчик unconfirmed откликов с since (ResponseError).
+
+    Отдельная метрика, не входит в алерт доли ошибок. Не путать с per-account
+    unconfirmed_today: он считается по AccountVacancy.response_status в
+    accounts_daily_breakdown/responses_for_account.
+    """
+    return await errors_since(session, since, error_type=_UNCONFIRMED_STATUS)
