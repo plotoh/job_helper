@@ -323,10 +323,19 @@ class Worker:
                 logger.exception("Ошибка проверки изменений cookies")
 
     async def _maintenance_loop(self):
-        """Обслуживание логов: ретеншен + архив responses, раз в сутки."""
+        """???????????? ?????: ???????? + ????? responses, ??? ? ?????."""
         logger = logging.getLogger(__name__)
         while not self.stop_event.is_set():
             try:
+                from app.manual_review import get_protected_unconfirmed_artifact_paths
+
+                protected_paths: set[str] = set()
+                try:
+                    async with AsyncSessionLocal() as session:
+                        protected_paths = await get_protected_unconfirmed_artifact_paths(session)
+                except Exception:
+                    logger.exception("?? ??????? ???????? protected unconfirmed artifacts")
+
                 result = await asyncio.to_thread(
                     prune_logs,
                     logs_dir=settings.LOGS_DIR,
@@ -339,10 +348,11 @@ class Worker:
                         "tests": settings.LOG_MAX_AGE_DAYS,
                         "rejected": settings.LOG_MAX_AGE_DAYS,
                     },
+                    protected_paths=protected_paths,
                 )
-                logger.info("Логи: %s", result)
+                logger.info("????: %s", result)
             except Exception:
-                logger.exception("Ошибка обслуживания логов")
+                logger.exception("?????? ???????????? ?????")
             await self._interruptible_sleep(24 * 3600)
 
     async def _cleanup_old_vacancies(self):

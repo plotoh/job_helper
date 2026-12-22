@@ -800,11 +800,14 @@ class AccountWorker:
                     self.account_id, today, commit=False
                 )
             if effects.error_type is not None:
-                await error_repo.add(
+                err_row = await error_repo.add(
                     self.account_id, v_id,
                     effects.error_text or effects.error_type,
                     error_type=effects.error_type, commit=False,
                 )
+                if effects.error_type == ResponseErrorType.UNCONFIRMED.value and result.artifacts:
+                    await s3.flush()
+                    await error_repo.attach_artifacts(err_row.id, result.artifacts, commit=False)
             if effects.deactivate_vacancy:
                 await s3.execute(
                     sa_update(Vacancy).where(Vacancy.hh_id == v_id)

@@ -131,9 +131,14 @@ class HHResponseService(IResponseService):
         return await page_utils.safe_click(locator, label, timeout=timeout)
 
     async def _dump_page_debug(self, page, tag: str):
+        if hasattr(debug_dump, "last_dump_result"):
+            debug_dump.last_dump_result = None
         screenshot_path = await debug_dump.dump_page_debug(page, tag, screenshot=True)
         if screenshot_path:
             self._last_debug_screenshot = screenshot_path
+        dump_result = getattr(debug_dump, "last_dump_result", None)
+        if dump_result is not None and getattr(dump_result, "artifacts", None):
+            self._last_artifacts = list(dump_result.artifacts)
 
     # ---------- Детекторы ----------
 
@@ -244,6 +249,7 @@ class HHResponseService(IResponseService):
         """Отклик на вакансию. Возвращает статус вместе с контекстом попытки."""
         self._last_debug_screenshot = None
         self._last_error_details = ""
+        self._last_artifacts = None
         try:
             raw = await self._respond_to_vacancy(vacancy_url, resume_id, message, context)
         except AuthUndeterminedError as e:
@@ -254,6 +260,7 @@ class HHResponseService(IResponseService):
                 details=str(e),
                 transient=True,
                 screenshot=self._last_debug_screenshot,
+                artifacts=self._last_artifacts,
             )
         except TransientResponseError as e:
             logger.error("❌ Транзиентный сбой отклика: %s", e)
@@ -263,6 +270,7 @@ class HHResponseService(IResponseService):
                 details=str(e),
                 transient=True,
                 screenshot=self._last_debug_screenshot,
+                artifacts=self._last_artifacts,
             )
         try:
             status = ResponseStatus(raw)
@@ -274,6 +282,7 @@ class HHResponseService(IResponseService):
                 error_type=ResponseErrorType.UNKNOWN_STATUS.value,
                 details=f"unknown status: {raw!r}",
                 screenshot=self._last_debug_screenshot,
+                artifacts=self._last_artifacts,
             )
         if status == ResponseStatus.LAYOUT_DRIFT:
             return ResponseResult(
@@ -284,10 +293,12 @@ class HHResponseService(IResponseService):
                     or RESPONSE_LAYOUT_DRIFT_DEFAULT_DETAILS
                 ),
                 screenshot=self._last_debug_screenshot,
+                artifacts=self._last_artifacts,
             )
         return ResponseResult(
             status=status,
             screenshot=self._last_debug_screenshot,
+            artifacts=self._last_artifacts,
         )
 
     async def _detect_pre_response_state(self, page):
