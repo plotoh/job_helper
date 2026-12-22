@@ -76,18 +76,19 @@ async def test_success_cooldown_72h_blocks_then_allows(session, monkeypatch):
 
     # after 72h - available again (cooldown elapsed)
     async with maker() as s2:
-        from sqlalchemy import update as _upd, or_ as _or, select as _sel
-        from app.db.models import VacancyLease
-        now_utc=_utc(2026,1,5,10,0,1)
-        # diag: raw row
-        row = (await s2.execute(_sel(VacancyLease).where(VacancyLease.hh_id=='v1'))).scalar_one()
+        from sqlalchemy import or_, select, update
+        now_utc = _utc(2026, 1, 5, 10, 0, 1)
+        row = (await s2.execute(select(VacancyLease).where(VacancyLease.hh_id == 'v1'))).scalar_one()
         print('DIAG row', row.manual_review, row.next_attempt_at, row.claim_lease_until, row.confirmed_success_count)
-        # diag: manual update
-        stmt = (_upd(VacancyLease).where(VacancyLease.hh_id=='v1')
+        stmt = (
+            update(VacancyLease)
+            .where(VacancyLease.hh_id == 'v1')
             .where(VacancyLease.manual_review.is_(False))
-            .where(_or(VacancyLease.next_attempt_at.is_(None), VacancyLease.next_attempt_at <= now_utc))
-            .where(_or(VacancyLease.claim_lease_until.is_(None), VacancyLease.claim_lease_until <= now_utc))
-            .values(claimed_by_account_id=1).returning(VacancyLease.hh_id))
+            .where(or_(VacancyLease.next_attempt_at.is_(None), VacancyLease.next_attempt_at <= now_utc))
+            .where(or_(VacancyLease.claim_lease_until.is_(None), VacancyLease.claim_lease_until <= now_utc))
+            .values(claimed_by_account_id=1)
+            .returning(VacancyLease.hh_id)
+        )
         got = (await s2.execute(stmt)).scalar_one_or_none()
         print('DIAG manual update got=', got)
         await s2.rollback()
