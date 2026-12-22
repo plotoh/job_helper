@@ -21,6 +21,22 @@ from app.hh_client.response_status import PENDING_STATUS, TERMINAL_STATUSES, Res
 from app.utils.time_utils import MSK_TZ
 
 
+def claim_lease_minutes() -> int:
+    """Короткая аренда на время попытки (issue #10): 30–60 минут, дефолт 45."""
+    raw = getattr(settings, "CLAIM_LEASE_MINUTES", 45)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 45
+    return min(60, max(30, value))
+
+
+def _as_utc_naive(now: datetime) -> datetime:
+    if now.tzinfo is None:
+        return now
+    return now.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def _freshness_expr(now_utc: datetime):
     # Freshness relative to injected now (not DB CURRENT_TIMESTAMP).
     return case(
@@ -152,9 +168,20 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
     return stmt
 
 
-async def select_and_claim(session: AsyncSession, account_id: int, now: datetime) -> Optional[Vacancy]:
-    """Select and atomically claim next vacancy for account (issue #9)."""
-    now_utc = now.replace(tzinfo=None)
+async def select_and_claim(
+    session: AsyncSession,
+    account_id: int,
+    now: datetime,
+    *,
+    lease_minutes: int | None = None,
+    commit: bool = True,
+) -> Optional[Vacancy]:
+    """Select and atomically claim next vacancy for account (issue #9/#10)."""
+    now_utc = _as_utc_naive(now)
+    lease_minutes = claim_lease_minutes() if lease_minutes is None else min(60, max(30, int(lease_minutes)))
+
+    # Истёкшие аренды без фактической попытки возвращаются в пул (issue #10).
+    await release_expired_claims(session, now=now_utc, commit=False)
 
     breaker_open = await session.execute(
         select(SelectorBreaker.id)
@@ -215,10 +242,8 @@ async def select_and_claim(session: AsyncSession, account_id: int, now: datetime
             .values(
                 claimed_by_account_id=account_id,
                 claimed_at=now_utc,
-                # No 24h lease (spec #9). Short claim window prevents double-claim; #10 will own lifecycle.
-                claim_lease_until=now_utc + timedelta(minutes=45),
-                last_attempt_account_id=account_id,
-                last_attempt_at=now_utc,
+                # Короткое claim-окно; heartbeat продлевает его (issue #10).
+                claim_lease_until=now_utc + timedelta(minutes=lease_minutes),
             )
             .returning(VacancyLease.hh_id)
         )
@@ -231,8 +256,123 @@ async def select_and_claim(session: AsyncSession, account_id: int, now: datetime
         ).scalar_one_or_none()
         if vacancy is None:
             return None
-        await session.commit()
-        await session.refresh(vacancy)
+        if commit:
+            await session.commit()
+            await session.refresh(vacancy)
         return vacancy
 
     return None
+
+
+async def heartbeat_claim(
+    session: AsyncSession,
+    *,
+    hh_id: str,
+    account_id: int,
+    now: datetime,
+    lease_minutes: int | None = None,
+    commit: bool = False,
+) -> bool:
+    """Продлевает активную claim-аренду во время работы браузера (issue #10)."""
+    now_utc = _as_utc_naive(now)
+    lease_minutes = claim_lease_minutes() if lease_minutes is None else min(60, max(30, int(lease_minutes)))
+    stmt = (
+        update(VacancyLease)
+        .where(VacancyLease.hh_id == hh_id)
+        .where(VacancyLease.claimed_by_account_id == account_id)
+        .where(VacancyLease.claim_lease_until.is_not(None))
+        .where(VacancyLease.claim_lease_until > now_utc)
+        .values(claim_lease_until=now_utc + timedelta(minutes=lease_minutes))
+        .returning(VacancyLease.hh_id)
+    )
+    renewed = (await session.execute(stmt)).scalar_one_or_none()
+    if commit:
+        await session.commit()
+    return renewed is not None
+
+
+async def release_expired_claims(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    commit: bool = False,
+) -> list[str]:
+    """Возвращает истёкшие claim-аренды без фактической попытки в пул (issue #10)."""
+    now_utc = _as_utc_naive(now)
+    stmt = (
+        update(VacancyLease)
+        .where(VacancyLease.claim_lease_until.is_not(None))
+        .where(VacancyLease.claim_lease_until <= now_utc)
+        .values(claimed_by_account_id=None, claimed_at=None, claim_lease_until=None)
+        .returning(VacancyLease.hh_id)
+    )
+    released = list((await session.execute(stmt)).scalars().all())
+    if commit:
+        await session.commit()
+    return released
+
+
+async def record_attempt(
+    session: AsyncSession,
+    *,
+    hh_id: str,
+    account_id: int,
+    now: datetime,
+    commit: bool = False,
+) -> bool:
+    """Фиксирует фактическую попытку и снимает claim-аренду (issue #10)."""
+    now_utc = _as_utc_naive(now)
+    stmt = (
+        update(VacancyLease)
+        .where(VacancyLease.hh_id == hh_id)
+        .values(
+            attempt_count=VacancyLease.attempt_count + 1,
+            last_attempt_at=now_utc,
+            last_attempt_account_id=account_id,
+            claimed_by_account_id=None,
+            claimed_at=None,
+            claim_lease_until=None,
+        )
+        .returning(VacancyLease.hh_id)
+    )
+    updated = (await session.execute(stmt)).scalar_one_or_none()
+    if commit:
+        await session.commit()
+    return updated is not None
+
+
+async def claim_specific_vacancy(
+    session: AsyncSession,
+    *,
+    hh_id: str,
+    account_id: int,
+    now: datetime,
+    lease_minutes: int | None = None,
+    commit: bool = False,
+) -> bool:
+    """Ставит claim-аренду на уже выбранную вакансию (bridge для worker, issue #10)."""
+    now_utc = _as_utc_naive(now)
+    lease_minutes = claim_lease_minutes() if lease_minutes is None else min(60, max(30, int(lease_minutes)))
+    await release_expired_claims(session, now=now_utc, commit=False)
+    stmt = (
+        update(VacancyLease)
+        .where(VacancyLease.hh_id == hh_id)
+        .where(VacancyLease.manual_review.is_(False))
+        .where(
+            or_(
+                VacancyLease.claim_lease_until.is_(None),
+                VacancyLease.claim_lease_until <= now_utc,
+                VacancyLease.claimed_by_account_id == account_id,
+            )
+        )
+        .values(
+            claimed_by_account_id=account_id,
+            claimed_at=now_utc,
+            claim_lease_until=now_utc + timedelta(minutes=lease_minutes),
+        )
+        .returning(VacancyLease.hh_id)
+    )
+    claimed = (await session.execute(stmt)).scalar_one_or_none()
+    if commit:
+        await session.commit()
+    return claimed is not None

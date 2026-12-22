@@ -4,7 +4,13 @@ import pytest
 from sqlalchemy import select, text
 
 from app.db.models import Account, AccountDailyState, AccountVacancy, Vacancy, VacancyLease
-from app.vacancy_claim import select_and_claim
+from app.vacancy_claim import (
+    claim_lease_minutes,
+    heartbeat_claim,
+    record_attempt,
+    release_expired_claims,
+    select_and_claim,
+)
 
 
 def _utc(y, m, d, hh=12, mm=0, ss=0):
@@ -181,3 +187,165 @@ async def test_select_and_claim_respects_auth_pause_daily_limit_and_repeat(sessi
     got = await select_and_claim(session, account_id=1, now=now)
     assert got is not None
     assert got.hh_id == "r2"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_claim_lease_uses_config_and_clamps(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.CLAIM_LEASE_MINUTES", 90)
+    await _seed_base(session)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "x1", score=100, created_at=_utc(2026, 1, 2))
+    await session.commit()
+
+    got = await select_and_claim(session, account_id=1, now=now)
+    assert got is not None
+    lease = await session.get(VacancyLease, "x1")
+    assert lease is not None
+    # clamp to 60 minutes max
+    assert lease.claim_lease_until == _utc(2026, 1, 2, 11, 0, 0)
+    assert claim_lease_minutes() == 60
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_active_claim_blocks_other_account_until_expired(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary_paused")
+    session.add(Account(id=10, tg_username="primary_paused", resume_id="r0", is_enabled=True))
+    session.add(Account(id=1, tg_username="a1", resume_id="r1", is_enabled=True))
+    session.add(Account(id=2, tg_username="a2", resume_id="r2", is_enabled=True))
+    session.add(AccountDailyState(account_id=10, date=datetime(2026, 1, 2).date(), daily_limit=10, done_count=0, pauses=[], status="paused", pause_until=None, manual_override=False))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    await session.flush()
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "only", score=100, created_at=_utc(2026, 1, 2))
+    await session.commit()
+
+    got1 = await select_and_claim(session, account_id=1, now=now)
+    assert got1 is not None and got1.hh_id == "only"
+
+    # active lease blocks other account
+    got2 = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 10, 30, 0))
+    assert got2 is None
+
+    # after expiry without click it returns to pool same day
+    got3 = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 10, 46, 0))
+    assert got3 is not None
+    assert got3.hh_id == "only"
+    lease = await session.get(VacancyLease, "only")
+    assert lease is not None
+    assert lease.claimed_by_account_id == 2
+    assert lease.claim_lease_until == _utc(2026, 1, 2, 11, 31, 0)
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_heartbeat_extends_active_lease_and_prevents_expiry(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary_paused")
+    session.add(Account(id=10, tg_username="primary_paused", resume_id="r0", is_enabled=True))
+    session.add(Account(id=1, tg_username="a1", resume_id="r1", is_enabled=True))
+    session.add(Account(id=2, tg_username="a2", resume_id="r2", is_enabled=True))
+    session.add(AccountDailyState(account_id=10, date=datetime(2026, 1, 2).date(), daily_limit=10, done_count=0, pauses=[], status="paused", pause_until=None, manual_override=False))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    await session.flush()
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "only", score=100, created_at=_utc(2026, 1, 2))
+    await session.commit()
+
+    got1 = await select_and_claim(session, account_id=1, now=now)
+    assert got1 is not None
+
+    renewed = await heartbeat_claim(session, hh_id="only", account_id=1, now=_utc(2026, 1, 2, 10, 30, 0), commit=True)
+    assert renewed is True
+    lease = await session.get(VacancyLease, "only")
+    assert lease is not None
+    assert lease.claim_lease_until == _utc(2026, 1, 2, 11, 15, 0)
+
+    # still active at original expiry moment because heartbeat extended it
+    got2 = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 10, 46, 0))
+    assert got2 is None
+
+    # but expires after extended window (no heartbeat anymore)
+    got3 = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 11, 16, 0))
+    assert got3 is not None
+    assert got3.hh_id == "only"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_expired_claim_without_heartbeat_returns_to_pool_same_day(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary_paused")
+    session.add(Account(id=10, tg_username="primary_paused", resume_id="r0", is_enabled=True))
+    session.add(Account(id=1, tg_username="a1", resume_id="r1", is_enabled=True))
+    session.add(Account(id=2, tg_username="a2", resume_id="r2", is_enabled=True))
+    session.add(AccountDailyState(account_id=10, date=datetime(2026, 1, 2).date(), daily_limit=10, done_count=0, pauses=[], status="paused", pause_until=None, manual_override=False))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    await session.flush()
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "only", score=100, created_at=_utc(2026, 1, 2))
+    await session.commit()
+
+    got1 = await select_and_claim(session, account_id=1, now=now)
+    assert got1 is not None
+
+    # Simulate restart/no heartbeat: no heartbeat calls, just time passes.
+    released = await release_expired_claims(session, now=_utc(2026, 1, 2, 10, 46, 0), commit=True)
+    assert released == ["only"]
+
+    lease = await session.get(VacancyLease, "only")
+    assert lease is not None
+    assert lease.claimed_by_account_id is None
+    assert lease.claim_lease_until is None
+
+    got2 = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 10, 46, 0))
+    assert got2 is not None
+    assert got2.hh_id == "only"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_record_attempt_prevents_return_to_pool_as_free(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary_paused")
+    session.add(Account(id=10, tg_username="primary_paused", resume_id="r0", is_enabled=True))
+    session.add(Account(id=1, tg_username="a1", resume_id="r1", is_enabled=True))
+    session.add(Account(id=2, tg_username="a2", resume_id="r2", is_enabled=True))
+    session.add(AccountDailyState(account_id=10, date=datetime(2026, 1, 2).date(), daily_limit=10, done_count=0, pauses=[], status="paused", pause_until=None, manual_override=False))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 2).date(), daily_limit=2, done_count=0, pauses=[], status="active"))
+    await session.flush()
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "only", score=100, created_at=_utc(2026, 1, 2))
+    await session.commit()
+
+    got1 = await select_and_claim(session, account_id=1, now=now)
+    assert got1 is not None
+
+    # Actual attempt happened (click/response flow) -> record attempt.
+    recorded = await record_attempt(session, hh_id="only", account_id=1, now=_utc(2026, 1, 2, 10, 5, 0), commit=True)
+    assert recorded is True
+
+    lease = await session.get(VacancyLease, "only")
+    assert lease is not None
+    assert lease.attempt_count == 1
+    assert lease.last_attempt_account_id == 1
+    assert lease.last_attempt_at == _utc(2026, 1, 2, 10, 5, 0)
+    assert lease.claim_lease_until is None
+
+    # Even after original lease window passes, vacancy is not "returned as free":
+    # account 1 already attempted it; account 2 has no terminal AccountVacancy yet,
+    # but lease attempt fact is recorded and there is no active claim.
+    # Mark account 1 as having attempted in AccountVacancy to model real flow.
+    session.add(AccountVacancy(account_id=1, hh_id="only", responded=True, response_status="failed", response_date=_utc(2026, 1, 2, 10, 5, 0)))
+    await session.commit()
+
+    got2 = await select_and_claim(session, account_id=1, now=_utc(2026, 1, 2, 10, 50, 0))
+    assert got2 is None
+    # Another account may still be eligible by account-vacancy rules (not attempted by them),
+    # but this is not a "free return" of the same claim; claim was consumed by attempt.
+    got_other = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 10, 50, 0))
+    assert got_other is not None
+    assert got_other.hh_id == "only"
