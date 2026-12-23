@@ -40,3 +40,5 @@ Issue #14 (parent #1). После #13 появились `allocation_events` / a
 - Настройки/валидация #13 не менялись (только чтение).
 - Claim-событие не добавлялось.
 - Backfill истории не делался.
+
+- Upsert `alert_state` выполняется атомарно (`INSERT ... ON CONFLICT(alert_type) DO UPDATE ... WHERE cooldown/dedup`) для защиты от двойной отправки при конкурентных dispatch-вызовах; при неуспешной отправке claim освобождается (cooldown не расходуется).
