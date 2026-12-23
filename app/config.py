@@ -84,6 +84,11 @@ class Settings(BaseSettings):
     MAX_USES_PER_VACANCY: int = 3
     SUCCESS_FOLLOWUP_COOLDOWN_HOURS: int = 72
     ACCOUNT_VACANCY_COOLDOWN_HOURS: int = 24
+
+    # Issue #12: daily buckets over remainder R (after primary). Reserve = 100-secondary-tertiary.
+    SECONDARY_ALLOCATION_PERCENT: int = 35
+    TERTIARY_ALLOCATION_PERCENT: int = 35
+    RESERVE_TTL_DAYS: int = 10
     ERROR_REPORT_HOUR: int = 19
     ERROR_REPORT_MINUTE: int = 0
     # Пусто = писать rejected-логи в LOGS_DIR (не разъезжается при смене каталога).

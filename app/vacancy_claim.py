@@ -76,6 +76,40 @@ def _today_msk(now_utc: datetime):
     return aware.astimezone(MSK_TZ).date()
 
 
+BUCKET_UNASSIGNED = "unassigned"
+BUCKET_PRIMARY = "primary"
+BUCKET_SECONDARY = "secondary"
+BUCKET_TERTIARY = "tertiary"
+BUCKET_RESERVE = "reserve"
+ACTIVE_BUCKETS = {BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE}
+
+
+def allocation_percents() -> tuple[int, int, int]:
+    """Return (secondary, tertiary, reserve) after validation (issue #12)."""
+    sec = int(getattr(settings, "SECONDARY_ALLOCATION_PERCENT", 35))
+    ter = int(getattr(settings, "TERTIARY_ALLOCATION_PERCENT", 35))
+    if not (30 <= sec <= 40):
+        raise ValueError("SECONDARY_ALLOCATION_PERCENT must be in 30..40")
+    if not (30 <= ter <= 40):
+        raise ValueError("TERTIARY_ALLOCATION_PERCENT must be in 30..40")
+    reserve = 100 - sec - ter
+    if not (20 <= reserve <= 40):
+        raise ValueError("reserve percent must be in 20..40 (100-secondary-tertiary)")
+    return sec, ter, reserve
+
+
+def reserve_ttl_days() -> int:
+    raw = int(getattr(settings, "RESERVE_TTL_DAYS", 10))
+    if not (7 <= raw <= 14):
+        raise ValueError("RESERVE_TTL_DAYS must be in 7..14")
+    return raw
+
+
+def _reserve_release_utc(now_utc: datetime) -> datetime:
+    # TTL is counted in calendar days from assignment moment (UTC-naive storage).
+    return _as_utc_naive(now_utc) + timedelta(days=reserve_ttl_days())
+
+
 async def _remaining_limit(session: AsyncSession, account_id: int, today_msk) -> tuple[bool, int]:
     state = (
         await session.execute(
@@ -111,7 +145,247 @@ async def _resolve_primary(session: AsyncSession) -> Optional[Account]:
     return accounts[0]
 
 
-def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
+async def release_expired_reserve(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    commit: bool = False,
+) -> list[str]:
+    """Return expired reserve vacancies to the pool (issue #12)."""
+    now_utc = _as_utc_naive(now)
+    stmt = (
+        update(VacancyLease)
+        .where(VacancyLease.allocation_bucket == BUCKET_RESERVE)
+        .where(VacancyLease.reserved_until.is_not(None))
+        .where(VacancyLease.reserved_until <= now_utc)
+        .values(
+            allocation_bucket=BUCKET_UNASSIGNED,
+            bucket_date_msk=None,
+            reserved_until=None,
+        )
+        .returning(VacancyLease.hh_id)
+    )
+    released = list((await session.execute(stmt)).scalars().all())
+    if commit:
+        await session.commit()
+    return released
+
+
+async def _enabled_accounts_ordered(session: AsyncSession) -> list[Account]:
+    return list(
+        (
+            await session.execute(
+                select(Account).where(Account.is_enabled.is_(True)).order_by(Account.id)
+            )
+        ).scalars().all()
+    )
+
+
+def _global_pool_stmt(*, now_utc: datetime):
+    freshness_expr: Any = _freshness_expr(now_utc)
+    unconfirmed_anywhere = (
+        sa_select(AccountVacancy.hh_id)
+        .where(AccountVacancy.hh_id == Vacancy.hh_id)
+        .where(AccountVacancy.response_status == ResponseStatus.UNCONFIRMED.value)
+        .exists()
+    )
+    lease_manual_review = (
+        sa_select(VacancyLease.hh_id)
+        .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .where(VacancyLease.manual_review.is_(True))
+        .exists()
+    )
+    lease_next_attempt_block = (
+        sa_select(VacancyLease.hh_id)
+        .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .where(VacancyLease.next_attempt_at.is_not(None))
+        .where(VacancyLease.next_attempt_at > now_utc)
+        .exists()
+    )
+    lease_exists = (
+        sa_select(VacancyLease.hh_id)
+        .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .exists()
+    )
+    lease_success_limit_reached = (
+        sa_select(VacancyLease.hh_id)
+        .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .where(VacancyLease.confirmed_success_count >= settings.MAX_USES_PER_VACANCY)
+        .exists()
+    )
+    return (
+        sa_select(Vacancy.hh_id)
+        .where(Vacancy.is_actual.is_(True))
+        .where(Vacancy.used_count < settings.MAX_USES_PER_VACANCY)
+        .where(lease_exists)
+        .where(not_(unconfirmed_anywhere))
+        .where(not_(lease_manual_review))
+        .where(not_(lease_next_attempt_block))
+        .where(not_(lease_success_limit_reached))
+        .order_by(Vacancy.score.desc(), freshness_expr.desc(), Vacancy.created_at.desc(), Vacancy.hh_id.asc())
+    )
+
+
+async def ensure_daily_buckets(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    commit: bool = False,
+) -> dict[str, int]:
+    """Assign daily allocation buckets for unassigned/releasable vacancies (issue #12)."""
+    now_utc = _as_utc_naive(now)
+    today_msk = _today_msk(now_utc)
+    sec_pct, ter_pct, reserve_pct = allocation_percents()
+    _ = reserve_pct  # validated; reserve is the remainder bucket
+
+    await release_expired_reserve(session, now=now_utc, commit=False)
+
+    # Release stale non-reserve buckets from previous days (keep today's buckets stable).
+    await session.execute(
+        update(VacancyLease)
+        .where(VacancyLease.allocation_bucket.in_([BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY]))
+        .where(VacancyLease.bucket_date_msk.is_not(None))
+        .where(VacancyLease.bucket_date_msk != today_msk)
+        .values(allocation_bucket=BUCKET_UNASSIGNED, bucket_date_msk=None, reserved_until=None)
+    )
+    # Reserve from previous days remains reserve (claimable after formation day) until TTL expiry.
+    # Expired reserve was already returned to unassigned by release_expired_reserve().
+
+    pool_ids = list((await session.execute(_global_pool_stmt(now_utc=now_utc))).scalars().all())
+    if not pool_ids:
+        if commit:
+            await session.commit()
+        return {"primary": 0, "secondary": 0, "tertiary": 0, "reserve": 0}
+
+    # Active reserve stays in reserve bucket until TTL expiry; don't reshuffle it into today's slices.
+    active_reserve_ids = set(
+        (await session.execute(
+            select(VacancyLease.hh_id)
+            .where(VacancyLease.hh_id.in_(pool_ids))
+            .where(VacancyLease.allocation_bucket == BUCKET_RESERVE)
+            .where(VacancyLease.reserved_until.is_not(None))
+            .where(VacancyLease.reserved_until > now_utc)
+        )).scalars().all()
+    )
+    distributable_ids = [hh_id for hh_id in pool_ids if hh_id not in active_reserve_ids]
+
+    primary = await _resolve_primary(session)
+    primary_ok = False
+    primary_remaining = 0
+    primary_limit_for_slice = 0
+    if primary is not None:
+        primary_ok, primary_remaining = await _remaining_limit(session, primary.id, today_msk)
+        st = (await session.execute(
+            select(AccountDailyState).where(AccountDailyState.account_id == primary.id, AccountDailyState.date == today_msk)
+        )).scalar_one_or_none()
+        if st is not None and st.daily_limit is not None:
+            primary_limit_for_slice = max(0, int(st.daily_limit) - int(st.done_count or 0))
+        primary_remaining = primary_remaining if primary_ok else 0
+    # Keep primary bucket identity even when primary is temporarily unavailable (issue #12).
+    primary_slice_n = min(len(distributable_ids), primary_limit_for_slice)
+    primary_slice = distributable_ids[:primary_slice_n]
+    remainder = distributable_ids[primary_slice_n:]
+
+    accounts = await _enabled_accounts_ordered(session)
+    non_primary = [a for a in accounts if primary is None or a.id != primary.id]
+    secondary = non_primary[0] if len(non_primary) >= 1 else None
+    tertiary = non_primary[1] if len(non_primary) >= 2 else None
+
+    secondary_remaining = 0
+    tertiary_remaining = 0
+    if secondary is not None:
+        ok, rem = await _remaining_limit(session, secondary.id, today_msk)
+        secondary_remaining = rem if ok else 0
+    if tertiary is not None:
+        ok, rem = await _remaining_limit(session, tertiary.id, today_msk)
+        tertiary_remaining = rem if ok else 0
+
+    secondary_target = int((len(remainder) * sec_pct) // 100) if remainder else 0
+    tertiary_target = int((len(remainder) * ter_pct) // 100) if remainder else 0
+    secondary_n = min(secondary_target, secondary_remaining, len(remainder))
+    tertiary_n = min(tertiary_target, tertiary_remaining, max(0, len(remainder) - secondary_n))
+
+    secondary_slice = remainder[:secondary_n]
+    tertiary_slice = remainder[secondary_n:secondary_n + tertiary_n]
+    reserve_slice = remainder[secondary_n + tertiary_n:]
+
+    # Do not override buckets already assigned for today, and do not rewrite active reserve.
+    existing_assigned = {
+        row.hh_id: row.allocation_bucket
+        for row in (await session.execute(
+            select(VacancyLease.hh_id, VacancyLease.allocation_bucket)
+            .where(VacancyLease.hh_id.in_(pool_ids))
+            .where(
+                or_(
+                    and_(
+                        VacancyLease.bucket_date_msk == today_msk,
+                        VacancyLease.allocation_bucket.in_([BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE]),
+                    ),
+                    and_(
+                        VacancyLease.allocation_bucket == BUCKET_RESERVE,
+                        VacancyLease.reserved_until.is_not(None),
+                    ),
+                )
+            )
+        )).all()
+    }
+
+    async def _assign(hh_ids: list[str], bucket: str) -> int:
+        n = 0
+        for hh_id in hh_ids:
+            if hh_id in existing_assigned:
+                continue
+            values = {
+                "allocation_bucket": bucket,
+                "bucket_date_msk": today_msk,
+                "reserved_until": _reserve_release_utc(now_utc) if bucket == BUCKET_RESERVE else None,
+            }
+            stmt = (
+                update(VacancyLease)
+                .where(VacancyLease.hh_id == hh_id)
+                .where(
+                    or_(
+                        VacancyLease.bucket_date_msk.is_(None),
+                        VacancyLease.bucket_date_msk != today_msk,
+                        VacancyLease.allocation_bucket == BUCKET_UNASSIGNED,
+                    )
+                )
+                .values(**values)
+            )
+            res = await session.execute(stmt)
+            rowcount = int(getattr(res, "rowcount", 0) or 0)
+            if rowcount:
+                n += rowcount
+                existing_assigned[hh_id] = bucket
+        return n
+
+    assigned_primary = await _assign(primary_slice, BUCKET_PRIMARY)
+    assigned_secondary = await _assign(secondary_slice, BUCKET_SECONDARY) if secondary is not None else 0
+    assigned_tertiary = await _assign(tertiary_slice, BUCKET_TERTIARY) if tertiary is not None else 0
+    # If there is no secondary/tertiary account, spill remainder to reserve (not lost).
+    assigned_reserve = await _assign(reserve_slice, BUCKET_RESERVE)
+
+    if commit:
+        await session.commit()
+    return {
+        "primary": assigned_primary,
+        "secondary": assigned_secondary,
+        "tertiary": assigned_tertiary,
+        "reserve": assigned_reserve,
+    }
+
+
+def _bucket_for_account(*, account_id: int, primary: Optional[Account], non_primary: list[Account]) -> Optional[str]:
+    if primary is not None and account_id == primary.id:
+        return BUCKET_PRIMARY
+    if len(non_primary) >= 1 and account_id == non_primary[0].id:
+        return BUCKET_SECONDARY
+    if len(non_primary) >= 2 and account_id == non_primary[1].id:
+        return BUCKET_TERTIARY
+    return None
+
+
+def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime, allowed_buckets: set[str] | None = None, today_msk=None):
     freshness_expr: Any = _freshness_expr(now_utc)
     pending_cutoff = now_utc - timedelta(minutes=settings.PENDING_TTL_MINUTES)
 
@@ -181,6 +455,7 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
 
     stmt = (
         sa_select(Vacancy.hh_id)
+        .join(VacancyLease, VacancyLease.hh_id == Vacancy.hh_id)
         .where(Vacancy.is_actual.is_(True))
         .where(Vacancy.used_count < settings.MAX_USES_PER_VACANCY)
         .where(lease_exists)
@@ -191,8 +466,19 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime):
         .where(not_(lease_next_attempt_block))
         .where(not_(lease_claim_active))
         .where(not_(lease_success_limit_reached))
-        .order_by(Vacancy.score.desc(), freshness_expr.desc(), Vacancy.created_at.desc(), Vacancy.hh_id.asc())
     )
+    if allowed_buckets is not None:
+        stmt = stmt.where(VacancyLease.allocation_bucket.in_(allowed_buckets))
+    # Reserve is never processed on formation day (issue #12).
+    if today_msk is not None:
+        stmt = stmt.where(
+            or_(
+                VacancyLease.allocation_bucket != BUCKET_RESERVE,
+                VacancyLease.bucket_date_msk.is_(None),
+                VacancyLease.bucket_date_msk < today_msk,
+            )
+        )
+    stmt = stmt.order_by(Vacancy.score.desc(), freshness_expr.desc(), Vacancy.created_at.desc(), Vacancy.hh_id.asc())
     return stmt
 
 
@@ -204,12 +490,14 @@ async def select_and_claim(
     lease_minutes: int | None = None,
     commit: bool = True,
 ) -> Optional[Vacancy]:
-    """Select and atomically claim next vacancy for account (issue #9/#10)."""
+    """Select and atomically claim next vacancy for account (issue #9/#10/#12)."""
     now_utc = _as_utc_naive(now)
     lease_minutes = claim_lease_minutes() if lease_minutes is None else min(60, max(30, int(lease_minutes)))
 
-    # Истёкшие аренды без фактической попытки возвращаются в пул (issue #10).
+    # Release expired claims before selection (issue #10).
     await release_expired_claims(session, now=now_utc, commit=False)
+    # Assign/release daily buckets (issue #12).
+    await ensure_daily_buckets(session, now=now_utc, commit=False)
 
     breaker_open = await session.execute(
         select(SelectorBreaker.id)
@@ -229,17 +517,46 @@ async def select_and_claim(
         return None
 
     primary = await _resolve_primary(session)
+    accounts = await _enabled_accounts_ordered(session)
+    non_primary = [a for a in accounts if primary is None or a.id != primary.id]
     is_primary = primary is not None and primary.id == account_id
+    primary_ok, _primary_remaining = (False, 0)
+    if primary is not None:
+        primary_ok, _primary_remaining = await _remaining_limit(session, primary.id, today_msk)
+
+    role_bucket = _bucket_for_account(account_id=account_id, primary=primary, non_primary=non_primary)
+    allowed_buckets: set[str] = {BUCKET_UNASSIGNED}
+    if role_bucket is not None:
+        allowed_buckets.add(role_bucket)
+    if not is_primary:
+        # Non-primary accounts may use reserve (next days/capacity) and overflow across non-primary buckets.
+        allowed_buckets.update({BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE})
+        # Primary slice opens to other accounts only when primary is unavailable (issue #12).
+        if not primary_ok:
+            allowed_buckets.add(BUCKET_PRIMARY)
+    else:
+        # Primary keeps priority on unclaimed primary remainder.
+        allowed_buckets.add(BUCKET_PRIMARY)
 
     excluded: set[str] = set()
-    if not is_primary and primary is not None:
-        primary_ok, primary_remaining = await _remaining_limit(session, primary.id, today_msk)
-        if primary_ok and primary_remaining > 0:
-            primary_slice_stmt = _eligible_vacancy_ids_stmt(account_id=primary.id, now_utc=now_utc).limit(primary_remaining)
-            excluded = set((await session.execute(primary_slice_stmt)).scalars().all())
+    if not is_primary and primary is not None and primary_ok and _primary_remaining > 0:
+        primary_slice_stmt = _eligible_vacancy_ids_stmt(
+            account_id=primary.id,
+            now_utc=now_utc,
+            allowed_buckets={BUCKET_PRIMARY, BUCKET_UNASSIGNED},
+            today_msk=today_msk,
+        ).limit(_primary_remaining)
+        excluded = set((await session.execute(primary_slice_stmt)).scalars().all())
 
-    candidate_stmt = _eligible_vacancy_ids_stmt(account_id=account_id, now_utc=now_utc).limit(100)
+    candidate_stmt = _eligible_vacancy_ids_stmt(
+        account_id=account_id,
+        now_utc=now_utc,
+        allowed_buckets=allowed_buckets,
+        today_msk=today_msk,
+    ).limit(100)
     candidate_ids = list((await session.execute(candidate_stmt)).scalars().all())
+    if excluded and not primary_ok:
+        excluded = set()
     if excluded:
         candidate_ids = [hh_id for hh_id in candidate_ids if hh_id not in excluded]
 
