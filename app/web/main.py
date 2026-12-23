@@ -8,6 +8,7 @@ from app.web.routes import (
     allocation,
     filters,
     manual_review,
+    metrics,
     pages,
     settings,
     stats,
@@ -26,6 +27,7 @@ app.include_router(settings.router)
 app.include_router(filters.router)
 app.include_router(manual_review.router)
 app.include_router(allocation.router)
+app.include_router(metrics.router)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>Метрики распределения</title>
+  <style>
+    body { font-family: sans-serif; background: #f0f2f5; padding: 20px; color:#222; }
+    .card { background: white; border-radius: 8px; padding: 16px; margin: 10px 0; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 6px 8px; border-bottom: 1px solid #ddd; text-align: left; vertical-align: top; }
+    th { background:#fafafa; position: sticky; top: 0; }
+    .muted { color:#666; font-size: 0.9em; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:10px; background:#eee; font-size:0.85em; }
+    .ok { color:#1b7f3a; }
+    .bad { color:#b00020; }
+    .warn { color:#9a6700; }
+    .row { display:flex; gap:16px; flex-wrap:wrap; align-items:end; }
+    .field { display:flex; flex-direction:column; gap:4px; }
+    input, select { padding: 6px; }
+    button { padding: 8px 14px; border:none; border-radius:4px; cursor:pointer; background:#007bff; color:white; }
+    .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+    .kpi { background:#fafafa; border:1px solid #eee; border-radius:8px; padding:10px; }
+    .kpi .v { font-size: 20px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div style="background:#fff; padding:10px 20px; border-bottom:1px solid #ddd; margin-bottom:20px;">
+    <a href="/" style="margin-right:20px;">🏠 Дашборд</a>
+    <a href="/allocation-settings" style="margin-right:20px;">⚙️ Настройки распределения</a>
+    <a href="/metrics" style="font-weight:bold;">📊 Метрики</a>
+  </div>
+
+  <h1>📊 Метрики распределения (read-only)</h1>
+  <p class="muted" id="historyNote">Загрузка...</p>
+
+  <div class="card">
+    <div class="row">
+      <div class="field">
+        <label>Окно (MSK дней, включая сегодня)</label>
+        <input id="days" type="number" min="1" max="30" value="14">
+      </div>
+      <div class="field">
+        <button onclick="load()">Обновить</button>
+      </div>
+      <div class="field">
+        <span class="muted">Расчёт на лету, без записей в БД.</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Сводка</h2>
+    <div class="grid" id="kpis"></div>
+  </div>
+
+  <div class="card">
+    <h2>Индикатор предохранителя (selector breaker)</h2>
+    <div id="breakerBox" class="muted">Загрузка...</div>
+  </div>
+
+  <div class="card">
+    <h2>По дням (MSK): assigned / reserve / underfill</h2>
+    <div class="muted">underfill и reserve_taken — оценка/approximation (см. ADR-0003). Target для secondary/tertiary/reserve считается от R=secondary+tertiary+reserve assigned в день и snapshot процентов.</div>
+    <div style="overflow:auto; margin-top:8px;">
+      <table>
+        <thead>
+          <tr>
+            <th>День (MSK)</th><th>Assigned primary</th><th>secondary</th><th>tertiary</th><th>reserve</th><th>unassigned</th>
+            <th>reserve created</th><th>reserve expired</th><th>reserve released</th><th>reserve taken (approx)</th>
+            <th>underfill sec</th><th>underfill ter</th><th>underfill res</th><th>% source</th>
+          </tr>
+        </thead>
+        <tbody id="daysBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Usage / remaining по аккаунтам (AccountDailyState)</h2>
+    <div style="overflow:auto;">
+      <table>
+        <thead><tr><th>День</th><th>Account</th><th>Daily limit</th><th>Done</th><th>Remaining</th><th>Status</th></tr></thead>
+        <tbody id="usageBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Исходы по аккаунтам (terminal, MSK day)</h2>
+    <div style="overflow:auto;">
+      <table>
+        <thead><tr><th>День</th><th>Account</th><th>Success</th><th>Failed</th><th>Unconfirmed</th><th>Unconfirmed share</th></tr></thead>
+        <tbody id="outcomesBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+function pct(v) {
+  if (v === null || v === undefined) return '—';
+  return (v * 100).toFixed(1) + '%';
+}
+function esc(s){ return String(s ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'); }
+async function load() {
+  const days = Number(document.getElementById('days').value || 14);
+  const resp = await fetch(`/api/metrics/allocation?days=${encodeURIComponent(days)}`);
+  const data = await resp.json();
+  document.getElementById('historyNote').textContent = `${data.history_note} Первое событие: ${data.history_first_event_utc || 'нет данных'}. Окно: ${data.from_msk}..${data.to_msk} (MSK).`;
+
+  const t = data.totals || {};
+  const c = data.coverage || {};
+  const kpis = [
+    ['Reserve created', t.reserve_created],
+    ['Reserve expired', t.reserve_expired],
+    ['Reserve released', t.reserve_released],
+    ['Reserve taken (approx)', t.reserve_taken_approx],
+    ['Unconfirmed share', pct(t.unconfirmed_share)],
+    ['Coverage (actual)', pct(c.coverage_share)],
+    ['Covered / actual', `${c.covered_actual ?? 0} / ${c.actual_total ?? 0}`],
+    ['Terminal outcomes', t.terminal_total ?? 0],
+  ];
+  document.getElementById('kpis').innerHTML = kpis.map(([k,v]) => `<div class="kpi"><div class="muted">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+
+  const b = data.breaker || {};
+  const open = !!b.open_response_breaker;
+  const recent = (b.recent || []).slice(0,10).map(x => {
+    const cls = x.status === 'open' ? 'bad' : 'ok';
+    return `<tr><td>${esc(x.id)}</td><td>${esc(x.subsystem)}</td><td>${esc(x.selector)}</td><td class="${cls}">${esc(x.status)}</td><td>${esc(x.triggered_at||'')}</td><td>${esc(x.reset_at||'')}</td><td>${esc(x.reason||'')}</td></tr>`;
+  }).join('');
+  document.getElementById('breakerBox').innerHTML = `
+    <div>Response breaker open: <span class="${open ? 'bad':'ok'}" style="font-weight:700;">${open ? 'YES' : 'NO'}</span></div>
+    <div style="overflow:auto; margin-top:8px;"><table><thead><tr><th>ID</th><th>Subsystem</th><th>Selector</th><th>Status</th><th>Triggered</th><th>Reset</th><th>Reason</th></tr></thead><tbody>${recent || '<tr><td colspan="7" class="muted">Нет записей</td></tr>'}</tbody></table></div>`;
+
+  document.getElementById('daysBody').innerHTML = (data.per_day || []).map(d => {
+    const a = d.assigned || {}; const u = d.underfill || {};
+    return `<tr>
+      <td>${esc(d.day_msk)}</td>
+      <td>${esc(a.primary||0)}</td><td>${esc(a.secondary||0)}</td><td>${esc(a.tertiary||0)}</td><td>${esc(a.reserve||0)}</td><td>${esc(a.unassigned||0)}</td>
+      <td>${esc(d.reserve_created||0)}</td><td>${esc(d.reserve_expired||0)}</td><td>${esc(d.reserve_released||0)}</td><td>${esc(d.reserve_taken_approx||0)}</td>
+      <td>${esc(u.secondary||0)}</td><td>${esc(u.tertiary||0)}</td><td>${esc(u.reserve||0)}</td><td>${esc(d.target_percents_source||'')}</td>
+    </tr>`;
+  }).join('');
+
+  document.getElementById('usageBody').innerHTML = (data.usage_by_account_day || []).map(r => `
+    <tr><td>${esc(r.day_msk)}</td><td>${esc(r.tg_username||r.account_id)} (#${esc(r.account_id)})</td><td>${esc(r.daily_limit ?? '—')}</td><td>${esc(r.done_count)}</td><td>${esc(r.remaining ?? '—')}</td><td>${esc(r.status||'')}</td></tr>
+  `).join('') || '<tr><td colspan="6" class="muted">Нет данных</td></tr>';
+
+  document.getElementById('outcomesBody').innerHTML = (data.outcomes_by_account_day || []).map(r => {
+    const total = (r.success||0) + (r.failed||0) + (r.unconfirmed||0);
+    const share = total ? (r.unconfirmed/total) : null;
+    return `<tr><td>${esc(r.day_msk)}</td><td>${esc(r.tg_username||r.account_id)} (#${esc(r.account_id)})</td><td>${esc(r.success||0)}</td><td>${esc(r.failed||0)}</td><td>${esc(r.unconfirmed||0)}</td><td>${pct(share)}</td></tr>`;
+  }).join('') || '<tr><td colspan="6" class="muted">Нет данных</td></tr>';
+}
+load().catch(e => { document.getElementById('historyNote').textContent = String(e); });
+</script>
+</body>
+</html>
