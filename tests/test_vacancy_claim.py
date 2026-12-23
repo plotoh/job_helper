@@ -105,6 +105,10 @@ async def test_primary_priority_slice_blocks_secondary(session, monkeypatch):
     await _add_vacancy(session, "a", score=100, created_at=_utc(2026, 1, 2))
     await _add_vacancy(session, "b", score=90, created_at=_utc(2026, 1, 2))
     await _add_vacancy(session, "c", score=10, created_at=_utc(2026, 1, 2))
+    # extra remainder so issue #12 bucket split leaves a non-reserve item for secondary on formation day
+    await _add_vacancy(session, "d", score=9, created_at=_utc(2026, 1, 2))
+    await _add_vacancy(session, "e", score=8, created_at=_utc(2026, 1, 2))
+    await _add_vacancy(session, "f", score=7, created_at=_utc(2026, 1, 2))
     await session.commit()
 
     got_secondary = await select_and_claim(session, account_id=2, now=now)
