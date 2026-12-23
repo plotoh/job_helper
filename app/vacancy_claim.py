@@ -151,8 +151,13 @@ async def release_expired_reserve(
     now: datetime,
     commit: bool = False,
 ) -> list[str]:
-    """Return expired reserve vacancies to the pool (issue #12)."""
+    """Return expired reserve vacancies to the pool (issue #12).
+
+    Marks them as unassigned for today (bucket_date_msk=today) so the same pass
+    does not immediately re-assign them back into reserve.
+    """
     now_utc = _as_utc_naive(now)
+    today_msk = _today_msk(now_utc)
     stmt = (
         update(VacancyLease)
         .where(VacancyLease.allocation_bucket == BUCKET_RESERVE)
@@ -160,7 +165,7 @@ async def release_expired_reserve(
         .where(VacancyLease.reserved_until <= now_utc)
         .values(
             allocation_bucket=BUCKET_UNASSIGNED,
-            bucket_date_msk=None,
+            bucket_date_msk=today_msk,
             reserved_until=None,
         )
         .returning(VacancyLease.hh_id)
@@ -298,7 +303,7 @@ async def ensure_daily_buckets(
             or_(
                 and_(
                     VacancyLease.bucket_date_msk == today_msk,
-                    VacancyLease.allocation_bucket.in_([BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE]),
+                    VacancyLease.allocation_bucket.in_([BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE, BUCKET_UNASSIGNED]),
                 ),
                 and_(
                     VacancyLease.allocation_bucket == BUCKET_RESERVE,
