@@ -360,7 +360,7 @@ async def test_select_and_claim_commit_true_persists_on_early_return(session, mo
 
 @pytest.mark.pg
 @pytest.mark.asyncio
-async def test_reserve_ttl_boundary_and_new_account_release(session, monkeypatch):
+async def test_reserve_ttl_boundary_releases_and_new_account_can_claim(session, monkeypatch):
     monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
     monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
     monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
@@ -374,17 +374,44 @@ async def test_reserve_ttl_boundary_and_new_account_release(session, monkeypatch
     assert lease is not None
     assert lease.reserved_until == _utc(2026, 1, 9, 10, 0, 0)
 
-    # exactly at reserved_until => expired/released
-    await session.commit()
-    await select_and_claim(session, account_id=2, now=_utc(2026, 1, 9, 10, 0, 0))
-    # released to unassigned at boundary; then reassigned on pass; secondary has limit 0 but primary also 0.
-    # add a new enabled account (appears later) with capacity
+    # exactly at reserved_until => expired/released (boundary)
+    # primary has explicit day state with limit 0, so primary slice identity is 0 (not fallback).
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 9).date(), daily_limit=0, done_count=0, pauses=[], status="active"))
     session.add(Account(id=4, tg_username="newacc", resume_id="r4", is_enabled=True))
     session.add(AccountDailyState(account_id=4, date=datetime(2026, 1, 9).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
     await session.commit()
-    got2 = await select_and_claim(session, account_id=4, now=_utc(2026, 1, 9, 10, 0, 0))
-    assert got2 is not None
-    assert got2.hh_id == "ttl"
+    got = await select_and_claim(session, account_id=4, now=_utc(2026, 1, 9, 10, 0, 0))
+    assert got is not None
+    assert got.hh_id == "ttl"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_reserve_not_claimable_on_formation_day_but_claimable_next_day(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.RESERVE_TTL_DAYS", 10)
+    await _seed(session, primary_limit=0, sec_limit=0, ter_limit=0)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "rv", score=50, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=now, commit=True)
+    lease = await session.get(VacancyLease, "rv")
+    assert lease is not None and lease.allocation_bucket == "reserve"
+
+    # formation day: not claimable
+    got_same_day = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 12, 0, 0))
+    assert got_same_day is None
+
+    # next day: new enabled account can claim active reserve (bucket_date < today)
+    session.add(Account(id=4, tg_username="newacc", resume_id="r4", is_enabled=True))
+    session.add(AccountDailyState(account_id=4, date=datetime(2026, 1, 3).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 3).date(), daily_limit=0, done_count=0, pauses=[], status="active"))
+    await session.commit()
+    got_next = await select_and_claim(session, account_id=4, now=_utc(2026, 1, 3, 10, 0, 0))
+    assert got_next is not None
+    assert got_next.hh_id == "rv"
 
 
 @pytest.mark.pg
@@ -409,6 +436,97 @@ async def test_msk_midnight_bucket_date_boundary(session, monkeypatch):
     lease2 = await session.get(VacancyLease, "m2")
     assert lease2 is not None
     assert str(lease2.bucket_date_msk) == "2026-01-03"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_commit_false_early_return_does_not_persist(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    await _seed(session, primary_limit=1)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "x1", score=100, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    # make account disabled => early return
+    acc = await session.get(Account, 1)
+    acc.is_enabled = False
+    await session.commit()
+
+    got = await select_and_claim(session, account_id=1, now=now, commit=False)
+    assert got is None
+    await session.rollback()
+
+    lease = await session.get(VacancyLease, "x1")
+    assert lease is not None
+    assert lease.claimed_by_account_id is None
+    assert lease.allocation_bucket == "unassigned"  # no commit => no bucket assignment persisted
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_no_double_count_done_and_assigned_today_capacity(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
+    await _seed(session, primary_limit=1, sec_limit=5, ter_limit=5)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "d1", score=100, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    await _add_vacancy(session, "d2", score=90, created_at=_utc(2026, 1, 2, 9, 1, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=now, commit=True)
+    assert (await session.get(VacancyLease, "d1")).allocation_bucket == "primary"
+
+    # simulate primary taking d1 and finishing it (done_count increments, terminal AV exists)
+    from app.db.models import AccountVacancy
+    from app.vacancy_claim import apply_confirmed_success, record_attempt
+    await record_attempt(session, hh_id="d1", account_id=1, now=now, commit=False)
+    await apply_confirmed_success(session, hh_id="d1", now=now, commit=False)
+    session.add(AccountVacancy(account_id=1, hh_id="d1", responded=True, response_status="success", response_date=now))
+    st = (await session.execute(select(AccountDailyState).where(AccountDailyState.account_id == 1, AccountDailyState.date == datetime(2026,1,2).date()))).scalar_one()
+    st.done_count = 1
+    await session.commit()
+
+    # add a new vacancy: should be assignable (no double-count of done_count + assigned_today)
+    await _add_vacancy(session, "d3", score=80, created_at=_utc(2026, 1, 2, 11, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=_utc(2026, 1, 2, 12, 0, 0), commit=True)
+
+    # d2 was already distributed (non-primary remainder) and remains; d3 should also be distributed, not blocked by phantom capacity
+    lease_d3 = await session.get(VacancyLease, "d3")
+    assert lease_d3 is not None
+    assert lease_d3.allocation_bucket in {"secondary", "tertiary", "reserve"}
+
+    # ensure primary did not get over-assigned beyond limit across the day
+    rows = list((await session.execute(select(VacancyLease))).scalars().all())
+    primary_today = [r for r in rows if r.allocation_bucket == "primary" and str(r.bucket_date_msk) == "2026-01-02"]
+    assert len(primary_today) == 1
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_reserve_formation_day_near_msk_midnight(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
+    await _seed(session, primary_limit=0, sec_limit=5, ter_limit=5)
+    # 20:59:59 UTC = 23:59:59 MSK on 2026-01-02 (formation day is still 2026-01-02 MSK)
+    before_midnight = _utc(2026, 1, 2, 20, 59, 59)
+    await _add_vacancy(session, "rm", score=10, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=before_midnight, commit=True)
+    lease = await session.get(VacancyLease, "rm")
+    assert lease is not None
+    assert lease.allocation_bucket == "reserve"
+    assert str(lease.bucket_date_msk) == "2026-01-02"
+
+    # Same instant before MSK midnight: reserve must not be claimable (formation day)
+    got_before = await select_and_claim(session, account_id=2, now=before_midnight)
+    assert got_before is None
+
+    # 21:00:00 UTC = 00:00:00 MSK on 2026-01-03: next MSK day => reserve becomes claimable
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 3).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
+    await session.commit()
+    got_after = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 2, 21, 0, 0))
+    assert got_after is not None
+    assert got_after.hh_id == "rm"
 
 
 def test_allocation_percent_and_ttl_validation():
