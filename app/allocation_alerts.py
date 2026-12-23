@@ -1,11 +1,11 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -119,8 +119,9 @@ async def _claim_send_slot(
         AlertState.cooldown_until.is_(None),
         AlertState.cooldown_until <= now,
     )
+    # dedup_key is always a non-empty string for triggered decisions; keep a safe fallback.
     if dedup_key is None:
-        not_duplicate = or_(AlertState.last_sent_at.is_(None), AlertState.dedup_key.is_not(None))
+        not_duplicate = true()
     else:
         not_duplicate = or_(
             AlertState.last_sent_at.is_(None),
@@ -267,7 +268,7 @@ async def evaluate_unconfirmed_share_alert(session: AsyncSession, *, now: dateti
 
 def _format_drift_message(payload: dict[str, Any]) -> str:
     return (
-        "?? HH Parser: drift/breaker alert\n"
+        "⚠ HH Parser: drift/breaker alert\n"
         f"open_response_breakers={payload.get('open_response_breaker_count')}\n"
         f"layout_drift_last_{payload.get('window_minutes')}m={payload.get('layout_drift_count_window')} (threshold={payload.get('threshold')})\n"
         f"breaker_ids={payload.get('open_response_breaker_ids')}"
@@ -277,7 +278,7 @@ def _format_drift_message(payload: dict[str, Any]) -> str:
 def _format_unconfirmed_message(payload: dict[str, Any]) -> str:
     share = float(payload.get('share') or 0.0)
     return (
-        "?? HH Parser: unconfirmed share alert\n"
+        "⚠ HH Parser: unconfirmed share alert\n"
         f"unconfirmed={payload.get('unconfirmed')}/{payload.get('terminal_total')} ({share:.1%})\n"
         f"window={payload.get('window_hours')}h min_attempts={payload.get('min_attempts')} threshold={float(payload.get('threshold') or 0.0):.1%}"
     )
