@@ -170,14 +170,16 @@ async def test_preview_save_does_not_touch_current_day_state_and_global_applies_
     session.add(AccountDailyState(account_id=3, date=datetime(2026, 1, 3).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
     await session.commit()
     await ensure_daily_buckets(session, now=_utc(2026, 1, 3, 10, 0, 0), commit=True)
-    # New day redistributed (not stuck in yesterday's assignment); primary identity preserved.
+    # New day: stale non-reserve buckets released/reassigned; active reserve preserved until TTL.
     assert (await session.get(VacancyLease, "v0")).allocation_bucket == "primary"
-    buckets_day3 = {hid: (await session.get(VacancyLease, hid)).allocation_bucket for hid in ["v1", "v2", "v3"]}
-    assert set(buckets_day3.values()) <= {"primary", "secondary", "tertiary", "reserve"}
-    for hid in ["v0", "v1", "v2", "v3"]:
-        lease = await session.get(VacancyLease, hid)
-        assert lease is not None
-        assert lease.bucket_date_msk == datetime(2026, 1, 3).date()
+    v1 = await session.get(VacancyLease, "v1")
+    assert v1 is not None
+    assert v1.bucket_date_msk == datetime(2026, 1, 3).date()  # was secondary day2 -> released/reassigned day3
+    v2 = await session.get(VacancyLease, "v2")
+    v3 = await session.get(VacancyLease, "v3")
+    assert v2 is not None and v3 is not None
+    assert v2.allocation_bucket == "reserve"  # active reserve preserved (TTL not expired)
+    assert v3.allocation_bucket == "reserve"
 
 
 @pytest.mark.pg
