@@ -528,11 +528,10 @@ async def test_expired_reserve_not_reassigned_to_reserve_same_pass(session, monk
     assert lease2.bucket_date_msk == datetime(2026, 1, 9).date()  # released marker for same day
 
     # It must be claimable (returned to pool) rather than stuck in reserve.
-    session.add(Account(id=4, tg_username="newacc", resume_id="r4", is_enabled=True))
-    session.add(AccountDailyState(account_id=4, date=datetime(2026, 1, 9).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
     session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 9).date(), daily_limit=0, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 9).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
     await session.commit()
-    got = await select_and_claim(session, account_id=4, now=_utc(2026, 1, 9, 10, 0, 0))
+    got = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 9, 10, 0, 0))
     assert got is not None
     assert got.hh_id == "loop"
 
@@ -544,24 +543,27 @@ async def test_expired_reserve_redistributes_next_day_by_score(session, monkeypa
     monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
     monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
     monkeypatch.setattr("app.vacancy_claim.settings.RESERVE_TTL_DAYS", 7)
-    await _seed(session, primary_limit=1, sec_limit=5, ter_limit=5)
+    await _seed(session, primary_limit=1, sec_limit=0, ter_limit=0)
     now = _utc(2026, 1, 2, 10, 0, 0)
-    await _add_vacancy(session, "rv", score=50, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    # v1 fills primary slice; rv has no sec/ter capacity => reserve.
+    await _add_vacancy(session, "v1", score=100, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    await _add_vacancy(session, "rv", score=50, created_at=_utc(2026, 1, 2, 9, 1, 0))
     await session.commit()
     await ensure_daily_buckets(session, now=now, commit=True)
 
+    assert (await session.get(VacancyLease, "v1")).allocation_bucket == "primary"
     lease = await session.get(VacancyLease, "rv")
     assert lease is not None
     assert lease.allocation_bucket == "reserve"
 
-    # Expire and release on D9.
+    # Expire and release on D9 (same pass must not re-reserve).
     await ensure_daily_buckets(session, now=_utc(2026, 1, 9, 10, 0, 0), commit=True)
     lease2 = await session.get(VacancyLease, "rv")
     assert lease2 is not None
     assert lease2.allocation_bucket == "unassigned"
     assert lease2.reserved_until is None
 
-    # Next day it is distributed normally (not stuck unassigned forever).
+    # Next day it is distributed normally by score (not stuck unassigned forever).
     session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 10).date(), daily_limit=1, done_count=0, pauses=[], status="active"))
     session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 10).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
     session.add(AccountDailyState(account_id=3, date=datetime(2026, 1, 10).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
