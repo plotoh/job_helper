@@ -194,12 +194,8 @@ async def test_drift_alert_trigger_cooldown_and_dedup(session, monkeypatch):
     monkeypatch.setattr("app.allocation_alerts.settings.ALERT_DRIFT_LAYOUT_THRESHOLD", 3)
     monkeypatch.setattr("app.allocation_alerts.settings.ALERT_COOLDOWN_MINUTES", 60)
 
-    session.add(Account(id=1, tg_username="a", resume_id="r1", is_enabled=True))
-    session.add(Vacancy(hh_id="v1", title="V1", url="https://hh.ru/vacancy/v1", score=1, is_actual=True))
-    await session.flush()
-    # 3 layout_drift errors in window
-    for i in range(3):
-        session.add(ResponseError(account_id=1, vacancy_id="v1", error_text="x", error_type="layout_drift", created_at=_utc(2026, 1, 10, 12, i, 0)))
+    # Stable condition: open response breaker (does not depend on time window)
+    session.add(SelectorBreaker(subsystem="response", selector="apply_button", status="open", reason="layout drift", triggered_at=_utc(2026, 1, 10, 11, 0, 0)))
     await session.commit()
 
     notifier = FakeNotifier()
@@ -210,19 +206,39 @@ async def test_drift_alert_trigger_cooldown_and_dedup(session, monkeypatch):
     assert drift1["sent"] is True
     assert len(notifier.messages) == 1
 
-    # duplicate condition within cooldown => no send
+    # same condition within cooldown => no send
     res2 = await dispatch_alerts(session, now=_utc(2026, 1, 10, 12, 20, 0), notifier=notifier, commit=True)
     drift2 = next(r for r in res2 if r["alert_type"] == DRIFT_ALERT_TYPE)
     assert drift2["sent"] is False
     assert drift2["decision_reason"] in {"cooldown_active", "duplicate_condition"}
     assert len(notifier.messages) == 1
 
-    # after cooldown but same dedup key => still no spam
+    # after cooldown but same dedup key (same open breaker) => still no spam
     res3 = await dispatch_alerts(session, now=_utc(2026, 1, 10, 13, 20, 0), notifier=notifier, commit=True)
     drift3 = next(r for r in res3 if r["alert_type"] == DRIFT_ALERT_TYPE)
     assert drift3["sent"] is False
     assert drift3["decision_reason"] == "duplicate_condition"
     assert len(notifier.messages) == 1
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_drift_alert_triggers_on_layout_drift_threshold(session, monkeypatch):
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERTS_ENABLED", True)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_DRIFT_WINDOW_MINUTES", 15)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_DRIFT_LAYOUT_THRESHOLD", 2)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_COOLDOWN_MINUTES", 60)
+    session.add(Account(id=1, tg_username="a", resume_id="r1", is_enabled=True))
+    session.add(Vacancy(hh_id="v1", title="V1", url="https://hh.ru/vacancy/v1", score=1, is_actual=True))
+    await session.flush()
+    for i in range(2):
+        session.add(ResponseError(account_id=1, vacancy_id="v1", error_text="x", error_type="layout_drift", created_at=_utc(2026, 1, 10, 12, i, 0)))
+    await session.commit()
+    notifier = FakeNotifier()
+    res = await dispatch_alerts(session, now=_utc(2026, 1, 10, 12, 10, 0), notifier=notifier, commit=True)
+    drift = next(r for r in res if r["alert_type"] == DRIFT_ALERT_TYPE)
+    assert drift["triggered"] is True
+    assert drift["sent"] is True
 
 
 @pytest.mark.pg
