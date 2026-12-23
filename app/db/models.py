@@ -361,7 +361,7 @@ class AllocationEvent(Base):
     __table_args__ = (
         Index("ix_allocation_events_created_at", "created_at"),
         Index("ix_allocation_events_hh_id", "hh_id", "created_at"),
-        Index("ix_alloc_events_type_bucket_day", "event_type", "bucket_date_msk", "created_at"),
+        Index("ix_alloc_events_type_bucket_day", "event_type", "bucket", "bucket_date_msk", "created_at"),
     )
 
 

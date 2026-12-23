@@ -158,17 +158,26 @@ async def _release_failed_claim(
     Clears send markers only if our claim is still the active row, so a failed
     external send does not consume cooldown and can be retried.
     """
-    row = await _get_state(session, alert_type)
-    if row is None:
-        return
-    if row.last_sent_at != claimed_at:
-        return
-    if dedup_key is not None and row.dedup_key != dedup_key:
-        return
-    row.last_sent_at = None
-    row.cooldown_until = None
-    row.last_payload = payload
-    row.updated_at = claimed_at
+    from sqlalchemy import update
+
+    where = [
+        AlertState.alert_type == alert_type,
+        AlertState.last_sent_at == claimed_at,
+    ]
+    if dedup_key is None:
+        where.append(AlertState.dedup_key.is_(None))
+    else:
+        where.append(AlertState.dedup_key == dedup_key)
+    await session.execute(
+        update(AlertState)
+        .where(*where)
+        .values(
+            last_sent_at=None,
+            cooldown_until=None,
+            last_payload=payload,
+            updated_at=claimed_at,
+        )
+    )
     await session.flush()
 
 

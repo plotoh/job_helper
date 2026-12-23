@@ -15,9 +15,10 @@ from app.allocation_alerts import (
     _format_unconfirmed_message,
     dispatch_alerts,
 )
-from app.allocation_metrics import compute_allocation_metrics
+from app.allocation_metrics import _global_percents_for_day, compute_allocation_metrics
 from app.db.models import (
     Account,
+    AccountAllocationAudit,
     AccountDailyState,
     AccountVacancy,
     AllocationEvent,
@@ -502,3 +503,109 @@ async def test_claim_send_slot_dedup_key_string_still_dedupes(session):
         payload=payload,
     )
     assert claimed3 is True
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_metrics_reserve_taken_reassign_after_expire_counts_new_cycle(session):
+    session.add(Account(id=1, tg_username="a", resume_id="r1", is_enabled=True))
+    session.add(Vacancy(hh_id="r1", title="V1", url="https://hh.ru/vacancy/r1", score=1, is_actual=True))
+    await session.flush()
+
+    # old cycle: assigned then expired (must NOT block new cycle)
+    session.add(AllocationEvent(hh_id="r1", event_type="bucket_assign", bucket="reserve", bucket_date_msk=datetime(2026, 1, 9).date(), created_at=_utc(2026, 1, 9, 6, 0, 0), payload={}))
+    session.add(AllocationEvent(hh_id="r1", event_type="reserve_expire", bucket="unassigned", bucket_date_msk=datetime(2026, 1, 9).date(), created_at=_utc(2026, 1, 9, 20, 0, 0), payload={"reason": "ttl_expired"}))
+    # new cycle: reassigned next day, then taken
+    session.add(AllocationEvent(hh_id="r1", event_type="bucket_assign", bucket="reserve", bucket_date_msk=datetime(2026, 1, 10).date(), created_at=_utc(2026, 1, 10, 6, 0, 0), payload={}))
+    session.add(AccountVacancy(account_id=1, hh_id="r1", responded=True, response_status="success", response_date=_utc(2026, 1, 10, 9, 0, 0)))
+    await session.commit()
+
+    res = await compute_allocation_metrics(session, now=_utc(2026, 1, 10, 12, 0, 0), days=2)
+    day9 = next(d for d in res["per_day"] if d["day_msk"] == "2026-01-09")
+    day10 = next(d for d in res["per_day"] if d["day_msk"] == "2026-01-10")
+    assert day9["reserve_taken_approx"] == 0
+    assert day10["reserve_taken_approx"] == 1
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_metrics_reserve_taken_ignores_non_reserve_bucket_release(session):
+    session.add(Account(id=1, tg_username="a", resume_id="r1", is_enabled=True))
+    session.add(Vacancy(hh_id="r1", title="V1", url="https://hh.ru/vacancy/r1", score=1, is_actual=True))
+    await session.flush()
+
+    session.add(AllocationEvent(hh_id="r1", event_type="bucket_assign", bucket="reserve", bucket_date_msk=datetime(2026, 1, 10).date(), created_at=_utc(2026, 1, 10, 6, 0, 0), payload={}))
+    # non-reserve bucket_release (stale non-reserve release) must NOT exclude reserve_taken
+    session.add(AllocationEvent(hh_id="r1", event_type="bucket_release", bucket="unassigned", bucket_date_msk=datetime(2026, 1, 10).date(), created_at=_utc(2026, 1, 10, 7, 0, 0), payload={"from_bucket": "secondary", "reason": "new_msk_day"}))
+    session.add(AccountVacancy(account_id=1, hh_id="r1", responded=True, response_status="success", response_date=_utc(2026, 1, 10, 9, 0, 0)))
+    await session.commit()
+
+    res = await compute_allocation_metrics(session, now=_utc(2026, 1, 10, 12, 0, 0), days=1)
+    day = res["per_day"][0]
+    assert day["reserve_taken_approx"] == 1
+
+
+@pytest.mark.asyncio
+async def test_global_percents_fallback_chain_audit_db_config(session, monkeypatch):
+    day = datetime(2026, 1, 10).date()
+
+    # (c) no audit, no db row => config
+    monkeypatch.setattr("app.allocation_metrics.app_settings.SECONDARY_ALLOCATION_PERCENT", 31)
+    monkeypatch.setattr("app.allocation_metrics.app_settings.TERTIARY_ALLOCATION_PERCENT", 32)
+    got = await _global_percents_for_day(session, day)
+    assert got == {"secondary": 31, "tertiary": 32, "reserve": 37, "source": "config"}
+
+    # (b) db_current present, no audit => db_current
+    session.add(GlobalAllocationSettings(id=1, secondary_allocation_percent=33, tertiary_allocation_percent=34, reserve_ttl_days=10))
+    await session.commit()
+    got = await _global_percents_for_day(session, day)
+    assert got["source"] == "db_current"
+    assert (got["secondary"], got["tertiary"], got["reserve"]) == (33, 34, 33)
+
+    # (a) audit snapshot before end of MSK day => audit wins
+    # end of 2026-01-10 MSK is 2026-01-10 20:59:59.999999 UTC; audit created before that
+    session.add(AccountAllocationAudit(
+        created_at=_utc(2026, 1, 10, 20, 0, 0),
+        actor="test",
+        account_id=None,
+        entity="global_allocation_settings",
+        old_value=None,
+        new_value={"secondary_allocation_percent": 35, "tertiary_allocation_percent": 35, "reserve_ttl_days": 10},
+        comment=None,
+    ))
+    await session.commit()
+    got = await _global_percents_for_day(session, day)
+    assert got == {"secondary": 35, "tertiary": 35, "reserve": 30, "source": "audit"}
+
+
+@pytest.mark.asyncio
+async def test_global_percents_no_audit_does_not_crash(session, monkeypatch):
+    monkeypatch.setattr("app.allocation_metrics.app_settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.allocation_metrics.app_settings.TERTIARY_ALLOCATION_PERCENT", 35)
+    got = await _global_percents_for_day(session, datetime(2026, 1, 10).date())
+    assert got["source"] in {"config", "db_current"}
+    assert got["reserve"] == 100 - got["secondary"] - got["tertiary"]
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_dispatch_not_configured_no_cooldown_written(session, monkeypatch):
+    from app.db.models import AlertState
+
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERTS_ENABLED", True)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_COOLDOWN_MINUTES", 60)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_DRIFT_LAYOUT_THRESHOLD", 1)
+    session.add(SelectorBreaker(subsystem="response", selector="apply_button", status="open", reason="layout drift", triggered_at=_utc(2026, 1, 10, 11, 0, 0)))
+    await session.commit()
+
+    notifier = FakeNotifier(configured=False)
+
+    async def _no(_text):
+        from app.bot.notifier import NotifyResult
+
+        return NotifyResult(False, "not_configured")
+
+    notifier.send_message = _no
+    res = await dispatch_alerts(session, now=_utc(2026, 1, 10, 12, 0, 0), notifier=notifier, commit=True)
+    drift = next(r for r in res if r["alert_type"] == DRIFT_ALERT_TYPE)
+    assert drift["sent"] is False
+    st = await session.get(AlertState, DRIFT_ALERT_TYPE)
+    assert st is None or (st.last_sent_at is None and st.cooldown_until is None)

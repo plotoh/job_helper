@@ -326,8 +326,13 @@ class Worker:
 
 
     async def _alerts_loop(self):
-        """Periodic alert evaluation (issue #14)."""
+        """Periodic alert evaluation (issue #14).
+
+        Runs in all modes; notifier is no-op when alerts are disabled/not configured.
+        """
         logger = logging.getLogger(__name__)
+        interval = 300
+        backoff = interval
         while not self.stop_event.is_set():
             try:
                 from app.allocation_alerts import dispatch_alerts
@@ -337,9 +342,13 @@ class Worker:
                 for r in results:
                     if r.get("triggered") or r.get("sent"):
                         logger.info("Alert %s: %s", r.get("alert_type"), r.get("send_reason"))
+                backoff = interval
             except Exception:
                 logger.exception("Alert evaluation failed")
-            await self._interruptible_sleep(300)
+                backoff = min(1800, max(interval, backoff * 2))
+            jitter = min(30, max(0, backoff // 10))
+            sleep_s = backoff + (int(__import__("time").time()) % (jitter + 1))
+            await self._interruptible_sleep(sleep_s)
     async def _maintenance_loop(self):
         """???????????? ?????: ???????? + ????? responses, ??? ? ?????."""
         logger = logging.getLogger(__name__)
