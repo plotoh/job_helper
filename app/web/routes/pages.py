@@ -103,6 +103,11 @@ async def account_logs(
     return render(request, "worker_logs.html", {"logs": logs})
 
 
+@router.get("/allocation-settings")
+async def allocation_settings_page(request: Request):
+    return render(request, "allocation_settings.html")
+
+
 @router.get("/accounts/{account_id}")
 async def account_detail(
     account_id: int,

@@ -48,3 +48,17 @@ class SearchFilterUpdate(BaseModel):
     name: Optional[str] = None
     url: Optional[str] = None
     is_active: bool = False
+
+
+class AccountAllocationSettingIn(BaseModel):
+    account_id: int
+    daily_limit: Optional[int] = None
+
+
+class AllocationSettingsSaveRequest(BaseModel):
+    secondary_allocation_percent: int
+    tertiary_allocation_percent: int
+    reserve_ttl_days: int
+    accounts: list[AccountAllocationSettingIn] = []
+    comment: Optional[str] = None
+    actor: Optional[str] = None
