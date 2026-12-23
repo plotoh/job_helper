@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 
 import pytest
@@ -176,8 +177,12 @@ async def test_metrics_reserve_taken_approximation_excludes_expired(session):
 
 
 class FakeNotifier:
-    def __init__(self):
+    def __init__(self, configured: bool = True):
         self.messages = []
+        self.configured = configured
+
+    def is_configured(self) -> bool:
+        return self.configured
 
     async def send_message(self, text: str):
         self.messages.append(text)
@@ -347,3 +352,53 @@ async def test_preview_regression_http_does_not_change_db(client, web_factory):
     assert bad.status_code == 400
     after_bad = await counts()
     assert after_bad == before
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_concurrent_dispatch_sends_only_once(engine, monkeypatch):
+    """Two concurrent dispatches must produce exactly one notification (atomic alert_state upsert)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.db.models import AlertState
+
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERTS_ENABLED", True)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_UNCONFIRMED_WINDOW_HOURS", 24)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_UNCONFIRMED_MIN_ATTEMPTS", 5)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_UNCONFIRMED_SHARE_THRESHOLD", 0.10)
+    monkeypatch.setattr("app.allocation_alerts.settings.ALERT_COOLDOWN_MINUTES", 60)
+
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    # Seed a triggered unconfirmed condition.
+    async with maker() as session:
+        session.add(Account(id=1, tg_username="a", resume_id="r1", is_enabled=True))
+        for i in range(4):
+            session.add(Vacancy(hh_id=f"v{i}", title="V", url=f"https://hh.ru/vacancy/v{i}", score=1, is_actual=True))
+        await session.flush()
+        for i in range(4):
+            session.add(AccountVacancy(account_id=1, hh_id=f"v{i}", responded=True, response_status="success", response_date=_utc(2026, 1, 10, 10, i, 0)))
+        session.add(Vacancy(hh_id="v4", title="V", url="https://hh.ru/vacancy/v4", score=1, is_actual=True))
+        await session.flush()
+        session.add(AccountVacancy(account_id=1, hh_id="v4", responded=True, response_status="unconfirmed", response_date=_utc(2026, 1, 10, 10, 5, 0)))
+        await session.commit()
+
+    notifier = FakeNotifier()
+    now = _utc(2026, 1, 10, 12, 0, 0)
+
+    async def run_once():
+        async with maker() as session:
+            return await dispatch_alerts(session, now=now, notifier=notifier, commit=True)
+
+    r1, r2 = await asyncio.gather(run_once(), run_once())
+
+    # Exactly one real send.
+    assert len(notifier.messages) == 1
+    sent_flags = [next(r for r in res if r["alert_type"] == UNCONFIRMED_ALERT_TYPE)["sent"] for res in (r1, r2)]
+    assert sorted(sent_flags) == [False, True]
+
+    async with maker() as session:
+        state = (await session.execute(select(AlertState).where(AlertState.alert_type == UNCONFIRMED_ALERT_TYPE))).scalar_one()
+        assert state.last_sent_at == now
+        assert state.cooldown_until == _utc(2026, 1, 10, 13, 0, 0)
+        rows = (await session.execute(select(func.count()).select_from(AlertState).where(AlertState.alert_type == UNCONFIRMED_ALERT_TYPE))).scalar_one()
+        assert rows == 1

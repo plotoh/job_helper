@@ -1,11 +1,13 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.notifier import TelegramNotifier
@@ -39,26 +41,133 @@ async def _get_state(session: AsyncSession, alert_type: str) -> AlertState | Non
     return await session.get(AlertState, alert_type)
 
 
-async def _upsert_state(session: AsyncSession, *, alert_type: str, dedup_key: str | None, now: datetime, sent: bool, cooldown_minutes: int, payload: dict[str, Any]) -> None:
-    row = await _get_state(session, alert_type)
-    cooldown_until = (now + timedelta(minutes=cooldown_minutes)) if sent else (row.cooldown_until if row else None)
-    last_sent_at = now if sent else (row.last_sent_at if row else None)
-    if row is None:
-        row = AlertState(
-            alert_type=alert_type,
-            dedup_key=dedup_key,
-            last_sent_at=last_sent_at,
-            cooldown_until=cooldown_until,
-            last_payload=payload,
-            updated_at=now,
-        )
-        session.add(row)
+def _insert_for_session(session: AsyncSession):
+    bind = session.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    if dialect == "postgresql":
+        return pg_insert
+    if dialect == "sqlite":
+        return sqlite_insert
+    # Fallback: try generic insert with on_conflict_do_update (works for sqlite/pg in SA2)
+    from sqlalchemy import insert as generic_insert
+
+    return generic_insert
+
+
+async def _upsert_state_observability(
+    session: AsyncSession,
+    *,
+    alert_type: str,
+    dedup_key: str | None,
+    now: datetime,
+    payload: dict[str, Any],
+) -> None:
+    """Persist last seen payload/dedup without consuming cooldown/send markers."""
+    insert_fn = _insert_for_session(session)
+    stmt = insert_fn(AlertState).values(
+        alert_type=alert_type,
+        dedup_key=dedup_key,
+        last_sent_at=None,
+        cooldown_until=None,
+        last_payload=payload,
+        updated_at=now,
+    )
+    excluded = stmt.excluded
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["alert_type"],
+        set_={
+            "dedup_key": excluded.dedup_key,
+            "last_payload": excluded.last_payload,
+            "updated_at": excluded.updated_at,
+            # preserve last_sent_at/cooldown_until
+            "last_sent_at": AlertState.last_sent_at,
+            "cooldown_until": AlertState.cooldown_until,
+        },
+    )
+    await session.execute(stmt)
+    await session.flush()
+
+
+async def _claim_send_slot(
+    session: AsyncSession,
+    *,
+    alert_type: str,
+    dedup_key: str | None,
+    now: datetime,
+    cooldown_minutes: int,
+    payload: dict[str, Any],
+) -> bool:
+    """Atomically claim the right to send an alert.
+
+    Returns True only for the winner when cooldown is not active and the same
+    condition was not already sent (dedup). Prevents double-send under
+    concurrent dispatchers.
+    """
+    insert_fn = _insert_for_session(session)
+    cooldown_until = now + timedelta(minutes=cooldown_minutes)
+    stmt = insert_fn(AlertState).values(
+        alert_type=alert_type,
+        dedup_key=dedup_key,
+        last_sent_at=now,
+        cooldown_until=cooldown_until,
+        last_payload=payload,
+        updated_at=now,
+    )
+    excluded = stmt.excluded
+    # Send allowed when no active cooldown and not a duplicate already-sent condition.
+    allowed = or_(
+        AlertState.cooldown_until.is_(None),
+        AlertState.cooldown_until <= now,
+    )
+    if dedup_key is None:
+        not_duplicate = or_(AlertState.last_sent_at.is_(None), AlertState.dedup_key.is_not(None))
     else:
-        row.dedup_key = dedup_key
-        row.last_sent_at = last_sent_at
-        row.cooldown_until = cooldown_until
-        row.last_payload = payload
-        row.updated_at = now
+        not_duplicate = or_(
+            AlertState.last_sent_at.is_(None),
+            AlertState.dedup_key.is_(None),
+            AlertState.dedup_key != dedup_key,
+        )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["alert_type"],
+        set_={
+            "dedup_key": excluded.dedup_key,
+            "last_sent_at": excluded.last_sent_at,
+            "cooldown_until": excluded.cooldown_until,
+            "last_payload": excluded.last_payload,
+            "updated_at": excluded.updated_at,
+        },
+        where=allowed & not_duplicate,
+    ).returning(AlertState.alert_type)
+    res = await session.execute(stmt)
+    claimed = res.scalar_one_or_none() is not None
+    await session.flush()
+    return claimed
+
+
+async def _release_failed_claim(
+    session: AsyncSession,
+    *,
+    alert_type: str,
+    dedup_key: str | None,
+    claimed_at: datetime,
+    payload: dict[str, Any],
+) -> None:
+    """Release a claimed send slot when notifier send failed.
+
+    Clears send markers only if our claim is still the active row, so a failed
+    external send does not consume cooldown and can be retried.
+    """
+    row = await _get_state(session, alert_type)
+    if row is None:
+        return
+    if row.last_sent_at != claimed_at:
+        return
+    if dedup_key is not None and row.dedup_key != dedup_key:
+        return
+    row.last_sent_at = None
+    row.cooldown_until = None
+    row.last_payload = payload
+    row.updated_at = claimed_at
     await session.flush()
 
 
@@ -158,7 +267,7 @@ async def evaluate_unconfirmed_share_alert(session: AsyncSession, *, now: dateti
 
 def _format_drift_message(payload: dict[str, Any]) -> str:
     return (
-        "⚠️ HH Parser: drift/breaker alert\n"
+        "?? HH Parser: drift/breaker alert\n"
         f"open_response_breakers={payload.get('open_response_breaker_count')}\n"
         f"layout_drift_last_{payload.get('window_minutes')}m={payload.get('layout_drift_count_window')} (threshold={payload.get('threshold')})\n"
         f"breaker_ids={payload.get('open_response_breaker_ids')}"
@@ -168,7 +277,7 @@ def _format_drift_message(payload: dict[str, Any]) -> str:
 def _format_unconfirmed_message(payload: dict[str, Any]) -> str:
     share = float(payload.get('share') or 0.0)
     return (
-        "⚠️ HH Parser: unconfirmed share alert\n"
+        "?? HH Parser: unconfirmed share alert\n"
         f"unconfirmed={payload.get('unconfirmed')}/{payload.get('terminal_total')} ({share:.1%})\n"
         f"window={payload.get('window_hours')}h min_attempts={payload.get('min_attempts')} threshold={float(payload.get('threshold') or 0.0):.1%}"
     )
@@ -187,27 +296,47 @@ async def dispatch_alerts(session: AsyncSession, *, now: datetime | None = None,
         sent = False
         send_reason = decision.reason
         if decision.should_send:
-            notify = await notifier.send_message(formatter(decision.payload))
-            sent = notify.sent
-            send_reason = notify.reason
-            await _upsert_state(
-                session,
-                alert_type=decision.alert_type,
-                dedup_key=decision.dedup_key,
-                now=now_utc,
-                sent=sent,
-                cooldown_minutes=cooldown_minutes,
-                payload=decision.payload,
-            )
+            if not notifier.is_configured():
+                notify = await notifier.send_message(formatter(decision.payload))
+                sent = notify.sent
+                send_reason = notify.reason
+                await _upsert_state_observability(
+                    session,
+                    alert_type=decision.alert_type,
+                    dedup_key=decision.dedup_key,
+                    now=now_utc,
+                    payload=decision.payload,
+                )
+            else:
+                claimed = await _claim_send_slot(
+                    session,
+                    alert_type=decision.alert_type,
+                    dedup_key=decision.dedup_key,
+                    now=now_utc,
+                    cooldown_minutes=cooldown_minutes,
+                    payload=decision.payload,
+                )
+                if claimed:
+                    notify = await notifier.send_message(formatter(decision.payload))
+                    sent = notify.sent
+                    send_reason = notify.reason
+                    if not sent:
+                        await _release_failed_claim(
+                            session,
+                            alert_type=decision.alert_type,
+                            dedup_key=decision.dedup_key,
+                            claimed_at=now_utc,
+                            payload=decision.payload,
+                        )
+                else:
+                    send_reason = "cooldown_or_duplicate_race"
         else:
             # keep last seen payload for observability; do not extend cooldown
-            await _upsert_state(
+            await _upsert_state_observability(
                 session,
                 alert_type=decision.alert_type,
                 dedup_key=decision.dedup_key,
                 now=now_utc,
-                sent=False,
-                cooldown_minutes=cooldown_minutes,
                 payload=decision.payload,
             )
         results.append({
