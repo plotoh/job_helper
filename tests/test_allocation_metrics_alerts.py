@@ -10,6 +10,9 @@ from sqlalchemy.pool import StaticPool
 from app.allocation_alerts import (
     DRIFT_ALERT_TYPE,
     UNCONFIRMED_ALERT_TYPE,
+    _claim_send_slot,
+    _format_drift_message,
+    _format_unconfirmed_message,
     dispatch_alerts,
 )
 from app.allocation_metrics import compute_allocation_metrics
@@ -402,3 +405,100 @@ async def test_concurrent_dispatch_sends_only_once(engine, monkeypatch):
         assert state.cooldown_until == _utc(2026, 1, 10, 13, 0, 0)
         rows = (await session.execute(select(func.count()).select_from(AlertState).where(AlertState.alert_type == UNCONFIRMED_ALERT_TYPE))).scalar_one()
         assert rows == 1
+
+def test_alert_formatters_use_warning_emoji():
+    drift = _format_drift_message({
+        "open_response_breaker_count": 1,
+        "window_minutes": 15,
+        "layout_drift_count_window": 3,
+        "threshold": 3,
+        "open_response_breaker_ids": [7],
+    })
+    unconfirmed = _format_unconfirmed_message({
+        "unconfirmed": 1,
+        "terminal_total": 5,
+        "share": 0.2,
+        "window_hours": 24,
+        "min_attempts": 5,
+        "threshold": 0.1,
+    })
+    assert "⚠" in drift
+    assert "??" not in drift
+    assert "⚠" in unconfirmed
+    assert "??" not in unconfirmed
+
+
+@pytest.mark.asyncio
+async def test_claim_send_slot_dedup_key_none_cooldown_only(session):
+    now = _utc(2026, 1, 10, 12, 0, 0)
+    payload = {"k": "v"}
+    claimed = await _claim_send_slot(
+        session,
+        alert_type="t1",
+        dedup_key=None,
+        now=now,
+        cooldown_minutes=60,
+        payload=payload,
+    )
+    assert claimed is True
+    await session.commit()
+
+    # active cooldown => blocked
+    claimed2 = await _claim_send_slot(
+        session,
+        alert_type="t1",
+        dedup_key=None,
+        now=_utc(2026, 1, 10, 12, 30, 0),
+        cooldown_minutes=60,
+        payload=payload,
+    )
+    assert claimed2 is False
+
+    # after cooldown expiry => allowed again even without dedup key
+    claimed3 = await _claim_send_slot(
+        session,
+        alert_type="t1",
+        dedup_key=None,
+        now=_utc(2026, 1, 10, 13, 0, 0),
+        cooldown_minutes=60,
+        payload=payload,
+    )
+    assert claimed3 is True
+
+
+@pytest.mark.asyncio
+async def test_claim_send_slot_dedup_key_string_still_dedupes(session):
+    now = _utc(2026, 1, 10, 12, 0, 0)
+    payload = {"k": "v"}
+    claimed = await _claim_send_slot(
+        session,
+        alert_type="t2",
+        dedup_key="same",
+        now=now,
+        cooldown_minutes=60,
+        payload=payload,
+    )
+    assert claimed is True
+    await session.commit()
+
+    # after cooldown but same dedup key => blocked
+    claimed2 = await _claim_send_slot(
+        session,
+        alert_type="t2",
+        dedup_key="same",
+        now=_utc(2026, 1, 10, 13, 1, 0),
+        cooldown_minutes=60,
+        payload=payload,
+    )
+    assert claimed2 is False
+
+    # changed dedup key after cooldown => allowed
+    claimed3 = await _claim_send_slot(
+        session,
+        alert_type="t2",
+        dedup_key="changed",
+        now=_utc(2026, 1, 10, 13, 2, 0),
+        cooldown_minutes=60,
+        payload=payload,
+    )
+    assert claimed3 is True
