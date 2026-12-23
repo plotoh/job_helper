@@ -85,7 +85,26 @@ async def ensure_daily_state(state_repo, account_id, today, cfg: Dict, *, status
     if existing is not None:
         return existing, False
 
-    limit = generate_daily_limit(cfg["daily_limit_min"], cfg["daily_limit_max"])
+    # Issue #13: per-account fixed daily_limit from settings (applies on new day creation only).
+    configured_limit = None
+    session = getattr(state_repo, "session", None)
+    if session is not None:
+        from sqlalchemy import select as _select
+
+        from app.db.models import AccountAllocationSettings
+
+        row = (await session.execute(
+            _select(AccountAllocationSettings.daily_limit).where(AccountAllocationSettings.account_id == account_id)
+        )).scalar_one_or_none()
+        if row is not None:
+            configured_limit = int(row)
+
+    if configured_limit is not None:
+        if configured_limit < 0:
+            configured_limit = 0
+        limit = configured_limit
+    else:
+        limit = generate_daily_limit(cfg["daily_limit_min"], cfg["daily_limit_max"])
     pauses = generate_pauses(
         cfg["work_start_hour"], cfg["work_start_minute"],
         cfg["work_end_hour"], cfg["work_end_minute"],

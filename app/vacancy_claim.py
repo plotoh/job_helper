@@ -12,6 +12,8 @@ from app.db.models import (
     Account,
     AccountDailyState,
     AccountVacancy,
+    AllocationEvent,
+    GlobalAllocationSettings,
     SelectorBreaker,
     Vacancy,
     VacancyLease,
@@ -105,9 +107,34 @@ def reserve_ttl_days() -> int:
     return raw
 
 
-def _reserve_release_utc(now_utc: datetime) -> datetime:
+async def _effective_allocation_percents(session: AsyncSession) -> tuple[int, int, int]:
+    row = (await session.execute(select(GlobalAllocationSettings).where(GlobalAllocationSettings.id == 1))).scalar_one_or_none()
+    if row is None:
+        return allocation_percents()
+    sec = int(row.secondary_allocation_percent)
+    ter = int(row.tertiary_allocation_percent)
+    if not (30 <= sec <= 40) or not (30 <= ter <= 40):
+        return allocation_percents()
+    reserve = 100 - sec - ter
+    if not (20 <= reserve <= 40):
+        return allocation_percents()
+    return sec, ter, reserve
+
+
+async def _effective_reserve_ttl_days(session: AsyncSession) -> int:
+    row = (await session.execute(select(GlobalAllocationSettings).where(GlobalAllocationSettings.id == 1))).scalar_one_or_none()
+    if row is None:
+        return reserve_ttl_days()
+    raw = int(row.reserve_ttl_days)
+    if not (7 <= raw <= 14):
+        return reserve_ttl_days()
+    return raw
+
+
+def _reserve_release_utc(now_utc: datetime, ttl_days: int | None = None) -> datetime:
     # TTL is counted in calendar days from assignment moment (UTC-naive storage).
-    return _as_utc_naive(now_utc) + timedelta(days=reserve_ttl_days())
+    days = reserve_ttl_days() if ttl_days is None else int(ttl_days)
+    return _as_utc_naive(now_utc) + timedelta(days=days)
 
 
 async def _remaining_limit(session: AsyncSession, account_id: int, today_msk) -> tuple[bool, int]:
@@ -171,6 +198,16 @@ async def release_expired_reserve(
         .returning(VacancyLease.hh_id)
     )
     released = list((await session.execute(stmt)).scalars().all())
+    for hh_id in released:
+        session.add(AllocationEvent(
+            hh_id=str(hh_id),
+            account_id=None,
+            event_type="reserve_expire",
+            bucket=BUCKET_UNASSIGNED,
+            bucket_date_msk=today_msk,
+            created_at=now_utc,
+            payload={"from_bucket": BUCKET_RESERVE, "reason": "ttl_expired"},
+        ))
     if commit:
         await session.commit()
     return released
@@ -244,19 +281,35 @@ async def ensure_daily_buckets(
     """Assign daily allocation buckets for unassigned/releasable vacancies (issue #12)."""
     now_utc = _as_utc_naive(now)
     today_msk = _today_msk(now_utc)
-    sec_pct, ter_pct, reserve_pct = allocation_percents()
+    sec_pct, ter_pct, reserve_pct = await _effective_allocation_percents(session)
+    ttl_days = await _effective_reserve_ttl_days(session)
     _ = reserve_pct  # validated; reserve is the remainder bucket
 
     await release_expired_reserve(session, now=now_utc, commit=False)
 
     # Release stale non-reserve buckets from previous days (keep today's buckets stable).
-    await session.execute(
-        update(VacancyLease)
+    stale_rows = list((await session.execute(
+        sa_select(VacancyLease.hh_id, VacancyLease.allocation_bucket, VacancyLease.bucket_date_msk)
         .where(VacancyLease.allocation_bucket.in_([BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY]))
         .where(VacancyLease.bucket_date_msk.is_not(None))
         .where(VacancyLease.bucket_date_msk != today_msk)
-        .values(allocation_bucket=BUCKET_UNASSIGNED, bucket_date_msk=None, reserved_until=None)
-    )
+    )).all())
+    if stale_rows:
+        await session.execute(
+            update(VacancyLease)
+            .where(VacancyLease.hh_id.in_([r.hh_id for r in stale_rows]))
+            .values(allocation_bucket=BUCKET_UNASSIGNED, bucket_date_msk=None, reserved_until=None)
+        )
+        for r in stale_rows:
+            session.add(AllocationEvent(
+                hh_id=str(r.hh_id),
+                account_id=None,
+                event_type="bucket_release",
+                bucket=BUCKET_UNASSIGNED,
+                bucket_date_msk=today_msk,
+                created_at=now_utc,
+                payload={"from_bucket": str(r.allocation_bucket), "from_bucket_date_msk": str(r.bucket_date_msk) if r.bucket_date_msk else None, "reason": "new_msk_day"},
+            ))
     # Reserve from previous days remains reserve (claimable after formation day) until TTL expiry.
     # Expired reserve was already returned to unassigned by release_expired_reserve().
 
@@ -388,7 +441,7 @@ async def ensure_daily_buckets(
             values = {
                 "allocation_bucket": bucket,
                 "bucket_date_msk": today_msk,
-                "reserved_until": _reserve_release_utc(now_utc) if bucket == BUCKET_RESERVE else None,
+                "reserved_until": _reserve_release_utc(now_utc, ttl_days) if bucket == BUCKET_RESERVE else None,
             }
             stmt = (
                 update(VacancyLease)
@@ -407,6 +460,15 @@ async def ensure_daily_buckets(
             if rowcount:
                 n += rowcount
                 existing_assigned[hh_id] = bucket
+                session.add(AllocationEvent(
+                    hh_id=str(hh_id),
+                    account_id=None,
+                    event_type="bucket_assign",
+                    bucket=bucket,
+                    bucket_date_msk=today_msk,
+                    created_at=now_utc,
+                    payload={"source": "ensure_daily_buckets"},
+                ))
         return n
 
     assigned_primary = await _assign(primary_slice, BUCKET_PRIMARY)
