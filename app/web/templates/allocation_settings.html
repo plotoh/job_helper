@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>Настройки распределения</title>
+  <style>
+    body { font-family: sans-serif; background: #f0f2f5; padding: 20px; }
+    .card { background: white; border-radius: 8px; padding: 16px; margin: 10px 0; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 8px; border-bottom: 1px solid #ddd; text-align: left; }
+    input[type=number] { width: 100px; padding: 4px; }
+    .row { display:flex; gap:16px; flex-wrap:wrap; align-items:end; }
+    .field { display:flex; flex-direction:column; gap:4px; }
+    button { padding: 8px 14px; border:none; border-radius:4px; cursor:pointer; }
+    .btn-primary { background:#007bff; color:white; }
+    .btn-secondary { background:#6c757d; color:white; }
+    .muted { color:#666; font-size:0.9em; }
+    .err { color:#b00020; white-space:pre-wrap; }
+    .ok { color:#1b7f3a; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:10px; background:#eee; font-size:0.85em; }
+  </style>
+</head>
+<body>
+  <div style="background:#fff; padding:10px 20px; border-bottom:1px solid #ddd; margin-bottom:20px;">
+    <a href="/" style="margin-right:20px;">📊 Дашборд</a>
+    <a href="/allocation-settings" style="font-weight:bold;">⚙️ Настройки распределения</a>
+  </div>
+
+  <h1>⚙️ Настройки распределения и дневных лимитов</h1>
+  <p class="muted">Сохранение не меняет текущий MSK-день и не перетасовывает сегодняшние bucket. Дневные лимиты применятся при создании <code>AccountDailyState</code> на следующий MSK-день. Проценты/TTL — со следующего прохода распределения (без пересчёта existing_assigned/active reserve).</p>
+
+  <div class="card">
+    <h2>Глобальные настройки</h2>
+    <div class="row">
+      <div class="field"><label>Secondary % (30–40)</label><input id="sec" type="number" min="30" max="40"></div>
+      <div class="field"><label>Tertiary % (30–40)</label><input id="ter" type="number" min="30" max="40"></div>
+      <div class="field"><label>Reserve % (calc)</label><input id="reserve" type="number" disabled></div>
+      <div class="field"><label>Reserve TTL days (7–14)</label><input id="ttl" type="number" min="7" max="14"></div>
+      <div class="field"><label>Источник</label><span id="source" class="pill">-</span></div>
+    </div>
+    <p class="muted">Сумма secondary+tertiary должна быть 60–80% (reserve 20–40%).</p>
+  </div>
+
+  <div class="card">
+    <h2>Аккаунты (per-account daily_limit)</h2>
+    <p class="muted">Пустое значение = fallback (текущая логика генерации лимита). 0 допустим. Максимум 100000. Значение применяется на следующий MSK-день.</p>
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th><th>Username</th><th>Enabled</th><th>Настройка daily_limit (след. день)</th>
+          <th>Effective today</th><th>Done today</th><th>Remaining today</th><th>Today state</th><th>Share of sum % (preview)</th>
+        </tr>
+      </thead>
+      <tbody id="accountsBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Preview / buckets (текущий MSK-день, read-only)</h2>
+    <div id="bucketInfo" class="muted"></div>
+    <div id="previewMeta" class="muted" style="margin-top:8px;"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="field" style="flex:1; min-width:260px;"><label>Комментарий для аудита (optional)</label><input id="comment" type="text" style="width:100%; padding:6px;"></div>
+      <div class="field"><label>Actor</label><input id="actor" type="text" value="web-ui" style="padding:6px;"></div>
+    </div>
+    <div style="margin-top:12px; display:flex; gap:10px;">
+      <button class="btn-secondary" onclick="preview()">Пересчитать preview (без сохранения)</button>
+      <button class="btn-primary" onclick="save()">Сохранить (с аудитом)</button>
+    </div>
+    <div id="msg" style="margin-top:10px;"></div>
+  </div>
+
+<script>
+let current = null;
+function calcReserve() {
+  const sec = Number(document.getElementById('sec').value);
+  const ter = Number(document.getElementById('ter').value);
+  const reserve = (Number.isFinite(sec) && Number.isFinite(ter)) ? (100 - sec - ter) : '';
+  document.getElementById('reserve').value = reserve;
+}
+function renderAccounts(accounts, previewAccounts) {
+  const previewById = {};
+  (previewAccounts || []).forEach(a => previewById[a.account_id] = a);
+  const tbody = document.getElementById('accountsBody');
+  tbody.innerHTML = '';
+  for (const a of accounts) {
+    const p = previewById[a.account_id] || {};
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${a.account_id}</td>
+      <td>${a.tg_username || ''}</td>
+      <td>${a.is_enabled ? 'yes' : 'no'}</td>
+      <td><input type="number" min="0" max="100000" step="1" data-account-id="${a.account_id}" value="${a.configured_daily_limit ?? ''}" placeholder="fallback"></td>
+      <td>${p.effective_daily_limit_today ?? a.effective_daily_limit ?? ''}</td>
+      <td>${a.done_count ?? 0}</td>
+      <td>${p.remaining_today ?? a.remaining ?? ''}</td>
+      <td>${a.has_today_state ? (a.today_status || 'yes') : 'no state'}</td>
+      <td>${p.share_of_sum_percent ?? ''}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+function collectPayload() {
+  const accounts = [];
+  document.querySelectorAll('[data-account-id]').forEach(inp => {
+    const raw = inp.value;
+    accounts.push({account_id: Number(inp.dataset.accountId), daily_limit: raw === '' ? null : Number(raw)});
+  });
+  return {
+    secondary_allocation_percent: Number(document.getElementById('sec').value),
+    tertiary_allocation_percent: Number(document.getElementById('ter').value),
+    reserve_ttl_days: Number(document.getElementById('ttl').value),
+    accounts,
+    comment: document.getElementById('comment').value || null,
+    actor: document.getElementById('actor').value || 'web-ui',
+  };
+}
+function showMsg(text, ok=false) {
+  const el = document.getElementById('msg');
+  el.className = ok ? 'ok' : 'err';
+  el.textContent = text;
+}
+async function load() {
+  const resp = await fetch('/api/allocation-settings');
+  const data = await resp.json();
+  current = data;
+  document.getElementById('sec').value = data.global.secondary_allocation_percent;
+  document.getElementById('ter').value = data.global.tertiary_allocation_percent;
+  document.getElementById('ttl').value = data.global.reserve_ttl_days;
+  document.getElementById('source').textContent = data.global.source;
+  calcReserve();
+  renderAccounts(data.accounts, []);
+  const b = data.bucket_counts_today || {};
+  document.getElementById('bucketInfo').textContent = `MSK day: ${data.today_msk}. Buckets today: primary=${b.primary||0}, secondary=${b.secondary||0}, tertiary=${b.tertiary||0}, reserve=${b.reserve||0}, unassigned_today_row=${b.unassigned_today_row||0}. Totals: reserve_active_total=${b.reserve_active_total||0}, unassigned_total=${b.unassigned_total||0}.`;
+}
+async function preview() {
+  calcReserve();
+  const payload = collectPayload();
+  const resp = await fetch('/api/allocation-settings/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+  const data = await resp.json();
+  if (!resp.ok) { showMsg(data.detail || 'Ошибка валидации'); return; }
+  showMsg('Preview обновлён (без сохранения).', true);
+  document.getElementById('reserve').value = data.global.reserve_percent;
+  renderAccounts(current.accounts, data.accounts);
+  document.getElementById('previewMeta').textContent = `Сумма effective daily_limit по enabled аккаунтам (сегодня): ${data.sum_effective_limits_enabled}. Reserve=${data.global.reserve_percent}%, TTL=${data.global.reserve_ttl_days}.`;
+}
+async function save() {
+  calcReserve();
+  const payload = collectPayload();
+  const resp = await fetch('/api/allocation-settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+  const data = await resp.json();
+  if (!resp.ok) { showMsg(data.detail || 'Ошибка сохранения'); return; }
+  showMsg('Сохранено. Аудит записан. Применение: daily_limit — со следующего MSK-дня; проценты/TTL — со следующего прохода распределения.', true);
+  await load();
+}
+document.getElementById('sec').addEventListener('input', calcReserve);
+document.getElementById('ter').addEventListener('input', calcReserve);
+load().catch(e => showMsg(String(e)));
+</script>
+</body>
+</html>
