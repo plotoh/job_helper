@@ -3,7 +3,16 @@
 from fastapi import FastAPI
 
 from app.utils.logging_setup import setup_logging
-from app.web.routes import accounts, allocation, filters, manual_review, pages, settings, stats, vacancies
+from app.web.routes import (
+    accounts,
+    allocation,
+    filters,
+    manual_review,
+    pages,
+    settings,
+    stats,
+    vacancies,
+)
 
 setup_logging()
 
