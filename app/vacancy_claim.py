@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, case, not_, or_, select, update
+from sqlalchemy import and_, case, not_, or_, select, text, update
 from sqlalchemy import select as sa_select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -272,6 +272,20 @@ def _global_pool_stmt(*, now_utc: datetime):
     )
 
 
+async def _lock_bucket_assignment(session: AsyncSession, *, today_msk) -> None:
+    """Serialize bucket assignment per MSK day (issue #31).
+
+    PostgreSQL: transaction-level advisory lock keyed by day.
+    SQLite: no-op (single-writer in practice; concurrent in-process writers are not supported).
+    """
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+    if dialect_name != "postgresql":
+        return
+    key = int(today_msk.strftime("%Y%m%d"))
+    await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": key})
+
+
 async def ensure_daily_buckets(
     session: AsyncSession,
     *,
@@ -281,6 +295,7 @@ async def ensure_daily_buckets(
     """Assign daily allocation buckets for unassigned/releasable vacancies (issue #12)."""
     now_utc = _as_utc_naive(now)
     today_msk = _today_msk(now_utc)
+    await _lock_bucket_assignment(session, today_msk=today_msk)
     sec_pct, ter_pct, reserve_pct = await _effective_allocation_percents(session)
     ttl_days = await _effective_reserve_ttl_days(session)
     _ = reserve_pct  # validated; reserve is the remainder bucket
