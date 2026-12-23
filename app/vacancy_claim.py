@@ -193,6 +193,7 @@ def _global_pool_stmt(*, now_utc: datetime):
         sa_select(VacancyLease.hh_id)
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.manual_review.is_(True))
+        .correlate(Vacancy)
         .exists()
     )
     lease_next_attempt_block = (
@@ -200,17 +201,20 @@ def _global_pool_stmt(*, now_utc: datetime):
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.next_attempt_at.is_not(None))
         .where(VacancyLease.next_attempt_at > now_utc)
+        .correlate(Vacancy)
         .exists()
     )
     lease_exists = (
         sa_select(VacancyLease.hh_id)
         .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .correlate(Vacancy)
         .exists()
     )
     lease_success_limit_reached = (
         sa_select(VacancyLease.hh_id)
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.confirmed_success_count >= settings.MAX_USES_PER_VACANCY)
+        .correlate(Vacancy)
         .exists()
     )
     return (
@@ -423,6 +427,7 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime, allowed_bu
         sa_select(VacancyLease.hh_id)
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.manual_review.is_(True))
+        .correlate(Vacancy)
         .exists()
     )
     lease_next_attempt_block = (
@@ -430,6 +435,7 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime, allowed_bu
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.next_attempt_at.is_not(None))
         .where(VacancyLease.next_attempt_at > now_utc)
+        .correlate(Vacancy)
         .exists()
     )
     lease_claim_active = (
@@ -437,12 +443,14 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime, allowed_bu
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.claim_lease_until.is_not(None))
         .where(VacancyLease.claim_lease_until > now_utc)
+        .correlate(Vacancy)
         .exists()
     )
 
     lease_exists = (
         sa_select(VacancyLease.hh_id)
         .where(VacancyLease.hh_id == Vacancy.hh_id)
+        .correlate(Vacancy)
         .exists()
     )
 
@@ -450,6 +458,7 @@ def _eligible_vacancy_ids_stmt(*, account_id: int, now_utc: datetime, allowed_bu
         sa_select(VacancyLease.hh_id)
         .where(VacancyLease.hh_id == Vacancy.hh_id)
         .where(VacancyLease.confirmed_success_count >= settings.MAX_USES_PER_VACANCY)
+        .correlate(Vacancy)
         .exists()
     )
 
