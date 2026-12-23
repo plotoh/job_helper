@@ -151,8 +151,13 @@ async def release_expired_reserve(
     now: datetime,
     commit: bool = False,
 ) -> list[str]:
-    """Return expired reserve vacancies to the pool (issue #12)."""
+    """Return expired reserve vacancies to the pool (issue #12).
+
+    Marks them as unassigned for today (bucket_date_msk=today) so the same pass
+    does not immediately re-assign them back into reserve.
+    """
     now_utc = _as_utc_naive(now)
+    today_msk = _today_msk(now_utc)
     stmt = (
         update(VacancyLease)
         .where(VacancyLease.allocation_bucket == BUCKET_RESERVE)
@@ -160,7 +165,7 @@ async def release_expired_reserve(
         .where(VacancyLease.reserved_until <= now_utc)
         .values(
             allocation_bucket=BUCKET_UNASSIGNED,
-            bucket_date_msk=None,
+            bucket_date_msk=today_msk,
             reserved_until=None,
         )
         .returning(VacancyLease.hh_id)
@@ -298,7 +303,7 @@ async def ensure_daily_buckets(
             or_(
                 and_(
                     VacancyLease.bucket_date_msk == today_msk,
-                    VacancyLease.allocation_bucket.in_([BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE]),
+                    VacancyLease.allocation_bucket.in_([BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE, BUCKET_UNASSIGNED]),
                 ),
                 and_(
                     VacancyLease.allocation_bucket == BUCKET_RESERVE,
@@ -308,10 +313,44 @@ async def ensure_daily_buckets(
         )
     )).all()
     existing_assigned = {row.hh_id: row.allocation_bucket for row in assigned_rows}
+
+    accounts = await _enabled_accounts_ordered(session)
+    non_primary = [a for a in accounts if primary is None or a.id != primary.id]
+    secondary = non_primary[0] if len(non_primary) >= 1 else None
+    tertiary = non_primary[1] if len(non_primary) >= 2 else None
+
+    # P1/#28: subtract already-assigned-today vacancies from capacity to prevent over-assignment.
+    # Avoid double-counting with done_count: exclude vacancies already terminal-responded by the
+    # bucket owner (their attempt is already reflected in AccountDailyState.done_count).
+    bucket_owner = {
+        BUCKET_PRIMARY: primary.id if primary is not None else None,
+        BUCKET_SECONDARY: secondary.id if secondary is not None else None,
+        BUCKET_TERTIARY: tertiary.id if tertiary is not None else None,
+    }
     assigned_today_counts = {BUCKET_PRIMARY: 0, BUCKET_SECONDARY: 0, BUCKET_TERTIARY: 0}
-    for row in assigned_rows:
-        if row.bucket_date_msk == today_msk and row.allocation_bucket in assigned_today_counts:
-            assigned_today_counts[row.allocation_bucket] += 1
+    today_rows = [
+        row for row in assigned_rows
+        if row.bucket_date_msk == today_msk and row.allocation_bucket in assigned_today_counts
+    ]
+    terminal_hh_ids_by_account: dict[int, set[str]] = {}
+    owner_ids = {aid for aid in bucket_owner.values() if aid is not None}
+    if today_rows and owner_ids:
+        hh_ids = [row.hh_id for row in today_rows]
+        term_rows = (await session.execute(
+            select(AccountVacancy.account_id, AccountVacancy.hh_id)
+            .where(AccountVacancy.account_id.in_(owner_ids))
+            .where(AccountVacancy.hh_id.in_(hh_ids))
+            .where(AccountVacancy.response_status.in_(TERMINAL_STATUSES))
+        )).all()
+        for aid, hh_id in term_rows:
+            terminal_hh_ids_by_account.setdefault(int(aid), set()).add(str(hh_id))
+    for row in today_rows:
+        owner_id = bucket_owner.get(str(row.allocation_bucket))
+        if owner_id is not None and row.hh_id in terminal_hh_ids_by_account.get(int(owner_id), set()):
+            continue
+        bucket = str(row.allocation_bucket)
+        if bucket in assigned_today_counts:
+            assigned_today_counts[bucket] += 1
 
     # Keep primary bucket identity even when primary is temporarily unavailable (issue #12).
     # P1 fix: do not over-assign when new vacancies appear during the day.
@@ -320,11 +359,6 @@ async def ensure_daily_buckets(
     primary_slice_n = min(len(unassigned_today_ids), primary_capacity)
     primary_slice = unassigned_today_ids[:primary_slice_n]
     remainder = unassigned_today_ids[primary_slice_n:]
-
-    accounts = await _enabled_accounts_ordered(session)
-    non_primary = [a for a in accounts if primary is None or a.id != primary.id]
-    secondary = non_primary[0] if len(non_primary) >= 1 else None
-    tertiary = non_primary[1] if len(non_primary) >= 2 else None
 
     secondary_remaining = 0
     tertiary_remaining = 0
