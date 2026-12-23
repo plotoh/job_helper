@@ -282,8 +282,13 @@ async def ensure_daily_buckets(
         st = (await session.execute(
             select(AccountDailyState).where(AccountDailyState.account_id == primary.id, AccountDailyState.date == today_msk)
         )).scalar_one_or_none()
-        if st is not None and st.daily_limit is not None:
-            primary_limit_for_slice = max(0, int(st.daily_limit) - int(st.done_count or 0))
+        if st is not None:
+            if st.daily_limit is None:
+                primary_limit_for_slice = 10**9
+            else:
+                primary_limit_for_slice = max(0, int(st.daily_limit) - int(st.done_count or 0))
+        else:
+            primary_limit_for_slice = 10**9
         primary_remaining = primary_remaining if primary_ok else 0
     # Keep primary bucket identity even when primary is temporarily unavailable (issue #12).
     primary_slice_n = min(len(distributable_ids), primary_limit_for_slice)
@@ -534,18 +539,10 @@ async def select_and_claim(
         primary_ok, _primary_remaining = await _remaining_limit(session, primary.id, today_msk)
 
     role_bucket = _bucket_for_account(account_id=account_id, primary=primary, non_primary=non_primary)
-    allowed_buckets: set[str] = {BUCKET_UNASSIGNED}
-    if role_bucket is not None:
-        allowed_buckets.add(role_bucket)
-    if not is_primary:
-        # Non-primary accounts may use reserve (next days/capacity) and overflow across non-primary buckets.
-        allowed_buckets.update({BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE})
-        # Primary slice opens to other accounts only when primary is unavailable (issue #12).
-        if not primary_ok:
-            allowed_buckets.add(BUCKET_PRIMARY)
-    else:
-        # Primary keeps priority on unclaimed primary remainder.
-        allowed_buckets.add(BUCKET_PRIMARY)
+    allowed_buckets: set[str] = {BUCKET_UNASSIGNED, BUCKET_PRIMARY, BUCKET_SECONDARY, BUCKET_TERTIARY, BUCKET_RESERVE}
+    # Primary keeps priority on its own bucket first (ordering/exclusion below).
+    _ = role_bucket
+    _ = is_primary
 
     excluded: set[str] = set()
     if not is_primary and primary is not None and primary_ok and _primary_remaining > 0:

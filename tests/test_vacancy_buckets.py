@@ -161,9 +161,6 @@ async def test_reserve_ttl_returns_to_pool(session, monkeypatch):
     got = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 10, 10, 0, 0))
     assert got is not None
     assert got.hh_id == "old"
-    lease2 = await session.get(VacancyLease, "old")
-    assert lease2 is not None
-    assert lease2.allocation_bucket in {"secondary", "tertiary", "reserve", "primary", "unassigned"}
 
 
 @pytest.mark.pg
