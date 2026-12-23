@@ -103,6 +103,7 @@ async def test_metrics_assigned_reserve_usage_outcomes_coverage(session):
     # vacancies
     for i in range(5):
         session.add(Vacancy(hh_id=f"v{i}", title=f"V{i}", url=f"https://hh.ru/vacancy/v{i}", score=1, is_actual=True))
+    await session.flush()
 
     # allocation events (day 2026-01-15 MSK)
     session.add(AllocationEvent(hh_id="v0", event_type="bucket_assign", bucket="primary", bucket_date_msk=datetime(2026, 1, 15).date(), created_at=_utc(2026, 1, 15, 6, 0, 0), payload={}))
@@ -156,6 +157,7 @@ async def test_metrics_reserve_taken_approximation_excludes_expired(session):
     session.add(Account(id=1, tg_username="a", resume_id="r1", is_enabled=True))
     session.add(Vacancy(hh_id="r1", title="V1", url="https://hh.ru/vacancy/r1", score=1, is_actual=True))
     session.add(Vacancy(hh_id="r2", title="V2", url="https://hh.ru/vacancy/r2", score=1, is_actual=True))
+    await session.flush()
 
     # r1: reserve assigned then terminal response (taken)
     session.add(AllocationEvent(hh_id="r1", event_type="bucket_assign", bucket="reserve", bucket_date_msk=datetime(2026, 1, 10).date(), created_at=_utc(2026, 1, 10, 6, 0, 0), payload={}))
@@ -194,6 +196,7 @@ async def test_drift_alert_trigger_cooldown_and_dedup(session, monkeypatch):
 
     session.add(Account(id=1, tg_username="a", resume_id="r1", is_enabled=True))
     session.add(Vacancy(hh_id="v1", title="V1", url="https://hh.ru/vacancy/v1", score=1, is_actual=True))
+    await session.flush()
     # 3 layout_drift errors in window
     for i in range(3):
         session.add(ResponseError(account_id=1, vacancy_id="v1", error_text="x", error_type="layout_drift", created_at=_utc(2026, 1, 10, 12, i, 0)))
@@ -257,6 +260,8 @@ async def test_unconfirmed_alert_threshold_and_cooldown(session, monkeypatch):
     # 4 terminal (below min attempts) -> no trigger
     for i in range(4):
         session.add(Vacancy(hh_id=f"v{i}", title="V", url=f"https://hh.ru/vacancy/v{i}", score=1, is_actual=True))
+    await session.flush()
+    for i in range(4):
         session.add(AccountVacancy(account_id=1, hh_id=f"v{i}", responded=True, response_status="success", response_date=_utc(2026, 1, 10, 10, i, 0)))
     await session.commit()
     notifier = FakeNotifier()
@@ -268,6 +273,7 @@ async def test_unconfirmed_alert_threshold_and_cooldown(session, monkeypatch):
 
     # add 1 unconfirmed => 1/5 = 20% > 10%
     session.add(Vacancy(hh_id="v4", title="V", url="https://hh.ru/vacancy/v4", score=1, is_actual=True))
+    await session.flush()
     session.add(AccountVacancy(account_id=1, hh_id="v4", responded=True, response_status="unconfirmed", response_date=_utc(2026, 1, 10, 10, 5, 0)))
     await session.commit()
     res2 = await dispatch_alerts(session, now=now, notifier=notifier, commit=True)
