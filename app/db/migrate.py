@@ -77,6 +77,7 @@ def classify_schema(
         "global_allocation_settings",
         "account_allocation_audit",
         "allocation_events",
+        "alert_state",
     }
     missing_baseline_tables = missing_tables - post_baseline_tables
     if missing_baseline_tables:

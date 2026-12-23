@@ -49,6 +49,7 @@ class Worker:
         self.maintenance_task = None
         self.heartbeat_task = None
         self.cookie_watch_task = None
+        self.alerts_task = None
         self.cookie_watcher = CookieWatcher(self.browser_manager)
         self.fatal_error: BaseException | None = None
         self.stop_event = asyncio.Event()
@@ -267,6 +268,7 @@ class Worker:
         self.maintenance_task = self._spawn("maintenance", self._maintenance_loop())
         self.heartbeat_task = self._spawn("heartbeat", self._heartbeat_loop())
         self.cookie_watch_task = self._spawn("cookie-watch", self._cookies_watch_loop())
+        self.alerts_task = self._spawn("alerts", self._alerts_loop())
 
         await self.stop_event.wait()
         await self.stop()
@@ -322,6 +324,22 @@ class Worker:
             except Exception:
                 logger.exception("Ошибка проверки изменений cookies")
 
+
+    async def _alerts_loop(self):
+        """Periodic alert evaluation (issue #14)."""
+        logger = logging.getLogger(__name__)
+        while not self.stop_event.is_set():
+            try:
+                from app.allocation_alerts import dispatch_alerts
+
+                async with AsyncSessionLocal() as session:
+                    results = await dispatch_alerts(session, commit=True)
+                for r in results:
+                    if r.get("triggered") or r.get("sent"):
+                        logger.info("Alert %s: %s", r.get("alert_type"), r.get("send_reason"))
+            except Exception:
+                logger.exception("Alert evaluation failed")
+            await self._interruptible_sleep(300)
     async def _maintenance_loop(self):
         """???????????? ?????: ???????? + ????? responses, ??? ? ?????."""
         logger = logging.getLogger(__name__)
