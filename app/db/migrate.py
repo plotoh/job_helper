@@ -70,7 +70,14 @@ def classify_schema(
     existing_model_tables = set(model_columns) & tables
     # Таблицы, добавленные миграциями после 0001_baseline (create_all-era DB
     # их не имеет; stamp baseline + upgrade их создаст).
-    post_baseline_tables = {"selector_breaker", "vacancy_lease"}
+    post_baseline_tables = {
+        "selector_breaker",
+        "vacancy_lease",
+        "account_allocation_settings",
+        "global_allocation_settings",
+        "account_allocation_audit",
+        "allocation_events",
+    }
     missing_baseline_tables = missing_tables - post_baseline_tables
     if missing_baseline_tables:
         return "partial", f"нет таблиц: {', '.join(sorted(missing_baseline_tables))}"

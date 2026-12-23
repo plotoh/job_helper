@@ -3,7 +3,16 @@
 from fastapi import FastAPI
 
 from app.utils.logging_setup import setup_logging
-from app.web.routes import accounts, filters, manual_review, pages, settings, stats, vacancies
+from app.web.routes import (
+    accounts,
+    allocation,
+    filters,
+    manual_review,
+    pages,
+    settings,
+    stats,
+    vacancies,
+)
 
 setup_logging()
 
@@ -16,6 +25,7 @@ app.include_router(vacancies.router)
 app.include_router(settings.router)
 app.include_router(filters.router)
 app.include_router(manual_review.router)
+app.include_router(allocation.router)
 
 
 if __name__ == "__main__":

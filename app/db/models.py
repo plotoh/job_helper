@@ -282,3 +282,82 @@ class Setting(Base):
     __tablename__ = 'settings'
     key = Column(String, primary_key=True)
     value = Column(String)
+
+
+class AccountAllocationSettings(Base):
+    """Per-account allocation settings (issue #13)."""
+
+    __tablename__ = "account_allocation_settings"
+
+    account_id = Column(BigInteger, ForeignKey("accounts.id"), primary_key=True)
+    daily_limit = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    updated_at = Column(DateTime, nullable=False, default=utc_now_naive, onupdate=utc_now_naive)
+    updated_by = Column(String(255), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("daily_limit >= 0", name="ck_account_allocation_settings_daily_limit_non_negative"),
+        CheckConstraint("daily_limit <= 100000", name="ck_account_allocation_settings_daily_limit_max"),
+    )
+
+
+class GlobalAllocationSettings(Base):
+    """Global allocation settings singleton (issue #13)."""
+
+    __tablename__ = "global_allocation_settings"
+
+    id = Column(Integer, primary_key=True)
+    secondary_allocation_percent = Column(Integer, nullable=False)
+    tertiary_allocation_percent = Column(Integer, nullable=False)
+    reserve_ttl_days = Column(Integer, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    updated_at = Column(DateTime, nullable=False, default=utc_now_naive, onupdate=utc_now_naive)
+    updated_by = Column(String(255), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("secondary_allocation_percent >= 30 AND secondary_allocation_percent <= 40", name="ck_global_alloc_secondary_pct"),
+        CheckConstraint("tertiary_allocation_percent >= 30 AND tertiary_allocation_percent <= 40", name="ck_global_alloc_tertiary_pct"),
+        CheckConstraint("(100 - secondary_allocation_percent - tertiary_allocation_percent) >= 20 AND (100 - secondary_allocation_percent - tertiary_allocation_percent) <= 40", name="ck_global_alloc_reserve_pct"),
+        CheckConstraint("reserve_ttl_days >= 7 AND reserve_ttl_days <= 14", name="ck_global_alloc_ttl_days"),
+        CheckConstraint("id = 1", name="ck_global_alloc_singleton"),
+    )
+
+
+class AccountAllocationAudit(Base):
+    """Append-only audit for allocation settings changes (issue #13)."""
+
+    __tablename__ = "account_allocation_audit"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    actor = Column(String(255), nullable=True)
+    account_id = Column(BigInteger, ForeignKey("accounts.id"), nullable=True)
+    entity = Column(String(64), nullable=False)
+    old_value = Column(JSON, nullable=True)
+    new_value = Column(JSON, nullable=True)
+    comment = Column(Text, nullable=True)
+
+    __table_args__ = (
+        Index("ix_account_allocation_audit_created_at", "created_at"),
+        Index("ix_account_allocation_audit_account_id", "account_id", "created_at"),
+    )
+
+
+class AllocationEvent(Base):
+    """Append-only allocation/reserve events for #14 metrics (issue #13)."""
+
+    __tablename__ = "allocation_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    hh_id = Column(String, ForeignKey("vacancies.hh_id"), nullable=False)
+    account_id = Column(BigInteger, ForeignKey("accounts.id"), nullable=True)
+    event_type = Column(String(32), nullable=False)
+    bucket = Column(String(16), nullable=True)
+    bucket_date_msk = Column(Date, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    payload = Column(JSON, nullable=True)
+
+    __table_args__ = (
+        Index("ix_allocation_events_created_at", "created_at"),
+        Index("ix_allocation_events_hh_id", "hh_id", "created_at"),
+    )
