@@ -112,6 +112,7 @@ class AccountVacancy(Base):
     __table_args__ = (
         Index('ix_account_vacancy_account_date', 'account_id', 'response_date'),
         Index('ix_account_vacancy_hh_status', 'hh_id', 'response_status'),
+        Index('ix_account_vacancy_account_status_date', 'account_id', 'response_status', 'response_date'),
     )
 
 
@@ -360,4 +361,18 @@ class AllocationEvent(Base):
     __table_args__ = (
         Index("ix_allocation_events_created_at", "created_at"),
         Index("ix_allocation_events_hh_id", "hh_id", "created_at"),
+        Index("ix_alloc_events_type_bucket_day", "event_type", "bucket_date_msk", "created_at"),
     )
+
+
+class AlertState(Base):
+    """Cooldown/dedup state for alerts (issue #14)."""
+
+    __tablename__ = "alert_state"
+
+    alert_type = Column(String(64), primary_key=True)
+    dedup_key = Column(String(255), nullable=True)
+    last_sent_at = Column(DateTime, nullable=True)
+    cooldown_until = Column(DateTime, nullable=True)
+    last_payload = Column(JSON, nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=utc_now_naive, onupdate=utc_now_naive)

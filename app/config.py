@@ -100,6 +100,17 @@ class Settings(BaseSettings):
     # Короткая claim-аренда на время реальной попытки отклика (issue #10).
     CLAIM_LEASE_MINUTES: int = 45
 
+    # --- Alerts / Telegram notifier (issue #14) ---
+    ALERTS_ENABLED: bool = False
+    TELEGRAM_BOT_TOKEN: Optional[str] = None
+    TELEGRAM_CHAT_ID: Optional[str] = None
+    ALERT_COOLDOWN_MINUTES: int = 60
+    ALERT_DRIFT_WINDOW_MINUTES: int = 15
+    ALERT_DRIFT_LAYOUT_THRESHOLD: int = 3
+    ALERT_UNCONFIRMED_WINDOW_HOURS: int = 24
+    ALERT_UNCONFIRMED_MIN_ATTEMPTS: int = 5
+    ALERT_UNCONFIRMED_SHARE_THRESHOLD: float = 0.10
+
     # Логирование и ретеншен
     LOG_LEVEL: str = "INFO"
     LOG_JSON: bool = False  # true — структурные JSON-логи (для сборщиков)
