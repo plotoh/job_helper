@@ -240,6 +240,227 @@ async def test_new_vacancy_gets_bucket_on_next_pass(session, monkeypatch):
     assert l2.allocation_bucket in {"secondary", "tertiary", "reserve"}
 
 
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_new_high_score_vacancy_does_not_overassign_primary(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
+    await _seed(session, primary_limit=1, sec_limit=1, ter_limit=1)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    # initial: v0 primary, v1 secondary, v2 tertiary, v3 reserve
+    for i in range(4):
+        await _add_vacancy(session, f"v{i}", score=100 - i, created_at=_utc(2026, 1, 2, 9, 0, i))
+    await session.commit()
+    await ensure_daily_buckets(session, now=now, commit=True)
+
+    # new higher-score vacancy appears later the same day
+    await _add_vacancy(session, "v_new", score=500, created_at=_utc(2026, 1, 2, 11, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=_utc(2026, 1, 2, 12, 0, 0), commit=True)
+
+    rows = list((await session.execute(select(VacancyLease).order_by(VacancyLease.hh_id))).scalars().all())
+    counts = {"primary": 0, "secondary": 0, "tertiary": 0, "reserve": 0}
+    for r in rows:
+        counts[r.allocation_bucket] = counts.get(r.allocation_bucket, 0) + 1
+    # no over-assignment: limits are 1/1/1
+    assert counts["primary"] == 1
+    assert counts["secondary"] == 1
+    assert counts["tertiary"] == 1
+    assert counts["reserve"] == 2
+    # old assignments stay stable
+    assert (await session.get(VacancyLease, "v0")).allocation_bucket == "primary"
+    assert (await session.get(VacancyLease, "v1")).allocation_bucket == "secondary"
+    assert (await session.get(VacancyLease, "v2")).allocation_bucket == "tertiary"
+    assert (await session.get(VacancyLease, "v3")).allocation_bucket == "reserve"
+    # new vacancy goes to reserve because other buckets are at daily limit
+    assert (await session.get(VacancyLease, "v_new")).allocation_bucket == "reserve"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_new_vacancy_fills_secondary_capacity_without_overassign(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
+    await _seed(session, primary_limit=1, sec_limit=2, ter_limit=1)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    # R has 3 items: sec gets 1, ter gets 1, reserve gets 1 (sec limit 2 allows 1 target)
+    for i in range(4):
+        await _add_vacancy(session, f"b{i}", score=100 - i, created_at=_utc(2026, 1, 2, 9, 0, i))
+    await session.commit()
+    await ensure_daily_buckets(session, now=now, commit=True)
+    assert (await session.get(VacancyLease, "b0")).allocation_bucket == "primary"
+    assert (await session.get(VacancyLease, "b1")).allocation_bucket == "secondary"
+    assert (await session.get(VacancyLease, "b2")).allocation_bucket == "tertiary"
+    assert (await session.get(VacancyLease, "b3")).allocation_bucket == "reserve"
+
+    # new vacancy appears; secondary still has capacity (limit 2, assigned 1)
+    await _add_vacancy(session, "b_new", score=500, created_at=_utc(2026, 1, 2, 11, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=_utc(2026, 1, 2, 12, 0, 0), commit=True)
+
+    rows = list((await session.execute(select(VacancyLease))).scalars().all())
+    counts = {"primary": 0, "secondary": 0, "tertiary": 0, "reserve": 0}
+    for r in rows:
+        counts[r.allocation_bucket] += 1
+    assert counts["primary"] == 1
+    assert counts["secondary"] == 2  # filled remaining capacity, not over-assigned
+    assert counts["tertiary"] == 1
+    assert counts["reserve"] == 1
+    assert (await session.get(VacancyLease, "b_new")).allocation_bucket == "secondary"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_select_and_claim_commit_false_does_not_persist(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    await _seed(session, primary_limit=1)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "c1", score=100, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    await session.commit()
+
+    got = await select_and_claim(session, account_id=1, now=now, commit=False)
+    assert got is not None
+    await session.rollback()  # simulate outer transaction rollback
+
+    lease = await session.get(VacancyLease, "c1")
+    assert lease is not None
+    assert lease.claimed_by_account_id is None
+    assert lease.allocation_bucket == "unassigned"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_select_and_claim_commit_true_persists_on_early_return(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    from app.db.models import SelectorBreaker
+    await _seed(session, primary_limit=1)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "e1", score=100, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    # expired claim that should be released by select_and_claim pre-pass
+    lease = await session.get(VacancyLease, "e1")
+    lease.claimed_by_account_id = 2
+    lease.claimed_at = _utc(2026, 1, 2, 9, 0, 0)
+    lease.claim_lease_until = _utc(2026, 1, 2, 9, 30, 0)
+    session.add(SelectorBreaker(subsystem="response", selector="x", status="open", strikes=1))
+    await session.commit()
+
+    got = await select_and_claim(session, account_id=1, now=now, commit=True)
+    assert got is None  # breaker open early return
+
+    # in a fresh read, pre-pass side effects must be committed
+    await session.rollback()
+    lease2 = await session.get(VacancyLease, "e1")
+    assert lease2 is not None
+    assert lease2.claimed_by_account_id is None
+    assert lease2.claim_lease_until is None
+    assert lease2.allocation_bucket == "primary"  # bucket assignment persisted
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_reserve_ttl_boundary_and_new_account_release(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.RESERVE_TTL_DAYS", 7)
+    await _seed(session, primary_limit=0, sec_limit=0, ter_limit=0)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    await _add_vacancy(session, "ttl", score=50, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=now, commit=True)
+    lease = await session.get(VacancyLease, "ttl")
+    assert lease is not None
+    assert lease.reserved_until == _utc(2026, 1, 9, 10, 0, 0)
+
+    # exactly at reserved_until => expired/released
+    await session.commit()
+    await select_and_claim(session, account_id=2, now=_utc(2026, 1, 9, 10, 0, 0))
+    # released to unassigned at boundary; then reassigned on pass; secondary has limit 0 but primary also 0.
+    # add a new enabled account (appears later) with capacity
+    session.add(Account(id=4, tg_username="newacc", resume_id="r4", is_enabled=True))
+    session.add(AccountDailyState(account_id=4, date=datetime(2026, 1, 9).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
+    await session.commit()
+    got2 = await select_and_claim(session, account_id=4, now=_utc(2026, 1, 9, 10, 0, 0))
+    assert got2 is not None
+    assert got2.hh_id == "ttl"
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_msk_midnight_bucket_date_boundary(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    await _seed(session, primary_limit=1)
+    # 20:59:59 UTC = 23:59:59 MSK (same MSK day 2026-01-02)
+    before_midnight = _utc(2026, 1, 2, 20, 59, 59)
+    await _add_vacancy(session, "m1", score=10, created_at=_utc(2026, 1, 2, 9, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=before_midnight, commit=True)
+    lease = await session.get(VacancyLease, "m1")
+    assert lease is not None
+    assert str(lease.bucket_date_msk) == "2026-01-02"
+
+    # 21:00:00 UTC = 00:00:00 MSK next day (2026-01-03)
+    after_midnight = _utc(2026, 1, 2, 21, 0, 0)
+    await _add_vacancy(session, "m2", score=20, created_at=_utc(2026, 1, 2, 21, 0, 0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=after_midnight, commit=True)
+    lease2 = await session.get(VacancyLease, "m2")
+    assert lease2 is not None
+    assert str(lease2.bucket_date_msk) == "2026-01-03"
+
+
+def test_allocation_percent_and_ttl_validation():
+    from app.vacancy_claim import allocation_percents
+
+    class S:
+        SECONDARY_ALLOCATION_PERCENT = 35
+        TERTIARY_ALLOCATION_PERCENT = 35
+        RESERVE_TTL_DAYS = 10
+
+    # valid boundaries
+    S.SECONDARY_ALLOCATION_PERCENT = 30
+    S.TERTIARY_ALLOCATION_PERCENT = 30
+    assert allocation_percents.__globals__["settings"].SECONDARY_ALLOCATION_PERCENT >= 0  # sanity
+    # direct function reads settings; test via monkeypatch-like manual call
+    import app.vacancy_claim as vc
+    old = (vc.settings.SECONDARY_ALLOCATION_PERCENT, vc.settings.TERTIARY_ALLOCATION_PERCENT, vc.settings.RESERVE_TTL_DAYS)
+    try:
+        vc.settings.SECONDARY_ALLOCATION_PERCENT = 30
+        vc.settings.TERTIARY_ALLOCATION_PERCENT = 30
+        assert vc.allocation_percents() == (30, 30, 40)
+        vc.settings.SECONDARY_ALLOCATION_PERCENT = 40
+        vc.settings.TERTIARY_ALLOCATION_PERCENT = 40
+        assert vc.allocation_percents() == (40, 40, 20)
+        vc.settings.SECONDARY_ALLOCATION_PERCENT = 29
+        vc.settings.TERTIARY_ALLOCATION_PERCENT = 35
+        with pytest.raises(ValueError):
+            vc.allocation_percents()
+        vc.settings.SECONDARY_ALLOCATION_PERCENT = 41
+        with pytest.raises(ValueError):
+            vc.allocation_percents()
+        vc.settings.SECONDARY_ALLOCATION_PERCENT = 35
+        vc.settings.TERTIARY_ALLOCATION_PERCENT = 29
+        with pytest.raises(ValueError):
+            vc.allocation_percents()
+        vc.settings.TERTIARY_ALLOCATION_PERCENT = 41
+        with pytest.raises(ValueError):
+            vc.allocation_percents()
+        vc.settings.RESERVE_TTL_DAYS = 7
+        assert vc.reserve_ttl_days() == 7
+        vc.settings.RESERVE_TTL_DAYS = 14
+        assert vc.reserve_ttl_days() == 14
+        vc.settings.RESERVE_TTL_DAYS = 6
+        with pytest.raises(ValueError):
+            vc.reserve_ttl_days()
+        vc.settings.RESERVE_TTL_DAYS = 15
+        with pytest.raises(ValueError):
+            vc.reserve_ttl_days()
+    finally:
+        (vc.settings.SECONDARY_ALLOCATION_PERCENT, vc.settings.TERTIARY_ALLOCATION_PERCENT, vc.settings.RESERVE_TTL_DAYS) = old
+
 @pytest.mark.pg
 @pytest.mark.asyncio
 async def test_reserve_respects_cooldown_and_max_uses(session, monkeypatch):
