@@ -685,3 +685,52 @@ async def test_reserve_respects_cooldown_and_max_uses(session, monkeypatch):
     await session.commit()
     got = await select_and_claim(session, account_id=2, now=_utc(2026, 1, 3, 10, 0, 0))
     assert got is None
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_concurrent_ensure_daily_buckets_no_overassignment(engine, monkeypatch):
+    """Two concurrent ensure_daily_buckets passes must not over-assign buckets (issue #31)."""
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
+
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    now = _utc(2026, 1, 2, 10, 0, 0)
+
+    async with maker() as session:
+        await _seed(session, primary_limit=2, sec_limit=10, ter_limit=10)
+        for i in range(22):
+            await _add_vacancy(session, f"c{i}", score=100 - i, created_at=_utc(2026, 1, 2, 9, 0, i))
+        await session.commit()
+
+    async def run_once():
+        async with maker() as session:
+            return await ensure_daily_buckets(session, now=now, commit=True)
+
+    r1, r2 = await asyncio.gather(run_once(), run_once())
+    assert isinstance(r1, dict)
+    assert isinstance(r2, dict)
+
+    async with maker() as session:
+        rows = list((await session.execute(select(VacancyLease).order_by(VacancyLease.hh_id))).scalars().all())
+        counts = {"primary": 0, "secondary": 0, "tertiary": 0, "reserve": 0, "unassigned": 0}
+        for r in rows:
+            counts[r.allocation_bucket] = counts.get(r.allocation_bucket, 0) + 1
+            assert r.bucket_date_msk == datetime(2026, 1, 2).date()
+        assert counts["primary"] == 2
+        assert counts["secondary"] == 7
+        assert counts["tertiary"] == 7
+        assert counts["reserve"] == 6
+        assert counts["unassigned"] == 0
+
+        # idempotent repeated pass: no reshuffle, no extra assignments
+        before = {r.hh_id: (r.allocation_bucket, r.bucket_date_msk) for r in rows}
+        res3 = await ensure_daily_buckets(session, now=now, commit=True)
+        assert res3 == {"primary": 0, "secondary": 0, "tertiary": 0, "reserve": 0}
+        rows2 = list((await session.execute(select(VacancyLease).order_by(VacancyLease.hh_id))).scalars().all())
+        after = {r.hh_id: (r.allocation_bucket, r.bucket_date_msk) for r in rows2}
+        assert before == after
