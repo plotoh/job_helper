@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings as app_settings
@@ -169,10 +169,19 @@ async def compute_allocation_metrics(session: AsyncSession, *, now: datetime | N
         if resp is None:
             continue
         # exclude if released/expired between assign and response
+        # only reserve-related events (issue #38): reserve_expire or explicit reserve bucket_release
         released = (await session.execute(
             select(AllocationEvent.id)
             .where(AllocationEvent.hh_id == hh_id)
-            .where(AllocationEvent.event_type.in_(["reserve_expire", "bucket_release"]))
+            .where(
+                or_(
+                    AllocationEvent.event_type == "reserve_expire",
+                    and_(
+                        AllocationEvent.event_type == "bucket_release",
+                        AllocationEvent.bucket == "reserve",
+                    ),
+                )
+            )
             .where(AllocationEvent.created_at >= assigned_at)
             .where(AllocationEvent.created_at <= resp)
             .limit(1)

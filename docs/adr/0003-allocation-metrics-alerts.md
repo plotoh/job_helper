@@ -42,3 +42,13 @@ Issue #14 (parent #1). После #13 появились `allocation_events` / a
 - Backfill истории не делался.
 
 - Upsert `alert_state` выполняется атомарно (`INSERT ... ON CONFLICT(alert_type) DO UPDATE ... WHERE cooldown/dedup`) для защиты от двойной отправки при конкурентных dispatch-вызовах; при неуспешной отправке claim освобождается (cooldown не расходуется).
+
+- At-least-once: если Telegram принял сообщение, но ответ потерян/клиент упал до фиксации результата, возможен повтор после retry/release claim; cooldown/dedup в lert_state минимизируют дубли, но не дают exactly-once.
+- _release_failed_claim выполняет условный UPDATE ... WHERE last_sent_at=claimed_at AND dedup_key=... (атомарный release только своей claim).
+- lert_state retention/cleanup не требуется сейчас: 1 строка на lert_type (рост O(1) по числу типов алертов).
+- Notifier: no-op при disabled/not configured; rate limit Telegram API отдельно не реализован (достаточны cooldown+dedup+низкая периодичность 5 мин). Unit-тесты покрывают no-op и один HTTP-вызов.
+- Alerts loop: фиксированный base interval 300s + небольшой jitter и backoff на ошибках; запуск во всех режимах допустим, т.к. notifier no-op при disabled/not configured.
+- Метрики: 
+eserve_taken исключает только reserve-related release/expire (
+eserve_expire или ucket_release с ucket=reserve) в интервале assign->response; старый expire до reassign не блокирует новый цикл.
+- Индексы: ix_alloc_events_type_bucket_day расширен bucket (event_type,bucket,bucket_date_msk,created_at) для reserve-фильтров; ix_account_vacancy_account_status_date метриками не используется напрямую (aggregate по response_date/status), но оставлен для account-сценариев; отдельный индекс AccountDailyState(date) не добавлен (объём мал: accounts*14 дней).
