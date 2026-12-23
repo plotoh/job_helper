@@ -177,8 +177,12 @@ async def test_metrics_reserve_taken_approximation_excludes_expired(session):
 
 
 class FakeNotifier:
-    def __init__(self):
+    def __init__(self, configured: bool = True):
         self.messages = []
+        self.configured = configured
+
+    def is_configured(self) -> bool:
+        return self.configured
 
     async def send_message(self, text: str):
         self.messages.append(text)
