@@ -126,6 +126,7 @@ async def test_reserve_not_processed_on_formation_day_then_released(session, mon
     from app.db.models import AccountVacancy
     session.add(AccountVacancy(account_id=2, hh_id="r1", responded=True, response_status="failed", response_date=_utc(2026,1,2,10,0,0)))
     session.add(AccountVacancy(account_id=2, hh_id="r2", responded=True, response_status="failed", response_date=_utc(2026,1,2,10,0,0)))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 3).date(), daily_limit=10, done_count=0, pauses=[], status="active"))
     session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 3).date(), daily_limit=10, done_count=0, pauses=[], status="active"))
     # expire old claim from previous day
     lease_r1 = await session.get(VacancyLease, "r1")
