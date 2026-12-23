@@ -174,7 +174,10 @@ async def test_preview_save_does_not_touch_current_day_state_and_global_applies_
     assert (await session.get(VacancyLease, "v0")).allocation_bucket == "primary"
     buckets_day3 = {hid: (await session.get(VacancyLease, hid)).allocation_bucket for hid in ["v1", "v2", "v3"]}
     assert set(buckets_day3.values()) <= {"primary", "secondary", "tertiary", "reserve"}
-    assert all((await session.get(VacancyLease, hid)).bucket_date_msk == datetime(2026, 1, 3).date() for hid in ["v0", "v1", "v2", "v3"])
+    for hid in ["v0", "v1", "v2", "v3"]:
+        lease = await session.get(VacancyLease, hid)
+        assert lease is not None
+        assert lease.bucket_date_msk == datetime(2026, 1, 3).date()
 
 
 @pytest.mark.pg
