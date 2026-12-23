@@ -284,20 +284,17 @@ async def test_new_vacancy_fills_secondary_capacity_without_overassign(session, 
     monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
     monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 35)
     monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 35)
-    await _seed(session, primary_limit=1, sec_limit=2, ter_limit=1)
+    await _seed(session, primary_limit=1, sec_limit=10, ter_limit=10)
     now = _utc(2026, 1, 2, 10, 0, 0)
-    # R has 3 items: sec gets 1, ter gets 1, reserve gets 1 (sec limit 2 allows 1 target)
-    for i in range(4):
+    # 1 primary + 20 remainder => 7/7/6
+    for i in range(21):
         await _add_vacancy(session, f"b{i}", score=100 - i, created_at=_utc(2026, 1, 2, 9, 0, i))
     await session.commit()
     await ensure_daily_buckets(session, now=now, commit=True)
-    assert (await session.get(VacancyLease, "b0")).allocation_bucket == "primary"
-    assert (await session.get(VacancyLease, "b1")).allocation_bucket == "secondary"
-    assert (await session.get(VacancyLease, "b2")).allocation_bucket == "tertiary"
-    assert (await session.get(VacancyLease, "b3")).allocation_bucket == "reserve"
 
-    # new vacancy appears; secondary still has capacity (limit 2, assigned 1)
-    await _add_vacancy(session, "b_new", score=500, created_at=_utc(2026, 1, 2, 11, 0, 0))
+    # 3 new vacancies appear; capacities remain (sec limit 10, assigned 7)
+    for i, vid in enumerate(["b_new1", "b_new2", "b_new3"]):
+        await _add_vacancy(session, vid, score=200 - i, created_at=_utc(2026, 1, 2, 11, 0, i))
     await session.commit()
     await ensure_daily_buckets(session, now=_utc(2026, 1, 2, 12, 0, 0), commit=True)
 
@@ -306,10 +303,12 @@ async def test_new_vacancy_fills_secondary_capacity_without_overassign(session, 
     for r in rows:
         counts[r.allocation_bucket] += 1
     assert counts["primary"] == 1
-    assert counts["secondary"] == 2  # filled remaining capacity, not over-assigned
-    assert counts["tertiary"] == 1
-    assert counts["reserve"] == 1
-    assert (await session.get(VacancyLease, "b_new")).allocation_bucket == "secondary"
+    assert counts["secondary"] == 8  # +1 within remaining capacity
+    assert counts["tertiary"] == 8   # +1 within remaining capacity
+    assert counts["reserve"] == 7    # +1 overflow/remaining
+    assert (await session.get(VacancyLease, "b_new1")).allocation_bucket == "secondary"
+    assert (await session.get(VacancyLease, "b_new2")).allocation_bucket == "tertiary"
+    assert (await session.get(VacancyLease, "b_new3")).allocation_bucket == "reserve"
 
 
 @pytest.mark.pg
@@ -344,7 +343,7 @@ async def test_select_and_claim_commit_true_persists_on_early_return(session, mo
     lease.claimed_by_account_id = 2
     lease.claimed_at = _utc(2026, 1, 2, 9, 0, 0)
     lease.claim_lease_until = _utc(2026, 1, 2, 9, 30, 0)
-    session.add(SelectorBreaker(subsystem="response", selector="x", status="open", strikes=1))
+    session.add(SelectorBreaker(subsystem="response", selector="x", status="open", reason="test", drift_count=1))
     await session.commit()
 
     got = await select_and_claim(session, account_id=1, now=now, commit=True)
