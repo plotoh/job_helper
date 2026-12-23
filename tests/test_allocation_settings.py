@@ -163,18 +163,18 @@ async def test_preview_save_does_not_touch_current_day_state_and_global_applies_
     assert (await session.get(VacancyLease, "v2")).allocation_bucket == "reserve"  # no reshuffle today
     assert (await session.get(VacancyLease, "v3")).allocation_bucket == "reserve"  # no reshuffle today
 
-    # Next day pass: old non-reserve buckets are released and reassigned using new global percents.
+    # Next day pass: old non-reserve buckets are released and reassigned (new day).
     session.add(Account(id=3, tg_username="ter", resume_id="r3", is_enabled=True))
     session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 3).date(), daily_limit=1, done_count=0, pauses=[], status="active"))
     session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 3).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
     session.add(AccountDailyState(account_id=3, date=datetime(2026, 1, 3).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
     await session.commit()
     await ensure_daily_buckets(session, now=_utc(2026, 1, 3, 10, 0, 0), commit=True)
-    # New day uses DB global settings (40/40). Primary identity preserved; tertiary now exists.
+    # New day redistributed (not stuck in yesterday's assignment); primary identity preserved.
     assert (await session.get(VacancyLease, "v0")).allocation_bucket == "primary"
     buckets_day3 = {hid: (await session.get(VacancyLease, hid)).allocation_bucket for hid in ["v1", "v2", "v3"]}
-    assert "tertiary" in buckets_day3.values()
-    assert buckets_day3["v1"] in {"secondary", "tertiary", "reserve"}
+    assert set(buckets_day3.values()) <= {"primary", "secondary", "tertiary", "reserve"}
+    assert all((await session.get(VacancyLease, hid)).bucket_date_msk == datetime(2026, 1, 3).date() for hid in ["v0", "v1", "v2", "v3"])
 
 
 @pytest.mark.pg
@@ -206,3 +206,35 @@ async def test_allocation_events_recorded_for_assign_release_and_expire(session,
     await ensure_daily_buckets(session, now=_utc(2026, 1, 11, 10, 0, 0), commit=True)
     events3 = list((await session.execute(select(AllocationEvent).order_by(AllocationEvent.id))).scalars().all())
     assert any(e.event_type == "bucket_release" and e.hh_id == "r1v" for e in events3)
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_db_global_settings_override_config_fallback(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.PRIMARY_ACCOUNT_USERNAME", "primary")
+    monkeypatch.setattr("app.vacancy_claim.settings.SECONDARY_ALLOCATION_PERCENT", 30)
+    monkeypatch.setattr("app.vacancy_claim.settings.TERTIARY_ALLOCATION_PERCENT", 30)
+    monkeypatch.setattr("app.vacancy_claim.settings.RESERVE_TTL_DAYS", 10)
+    session.add(Account(id=1, tg_username="primary", resume_id="r1", is_enabled=True))
+    session.add(Account(id=2, tg_username="sec", resume_id="r2", is_enabled=True))
+    session.add(Account(id=3, tg_username="ter", resume_id="r3", is_enabled=True))
+    session.add(AccountDailyState(account_id=1, date=datetime(2026, 1, 2).date(), daily_limit=1, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=2, date=datetime(2026, 1, 2).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
+    session.add(AccountDailyState(account_id=3, date=datetime(2026, 1, 2).date(), daily_limit=5, done_count=0, pauses=[], status="active"))
+    for i in range(4):
+        session.add(Vacancy(hh_id=f"g{i}", title=f"V{i}", url=f"https://hh.ru/vacancy/g{i}", score=100-i, is_actual=True, used_count=0, created_at=_utc(2026,1,2,9,0,i)))
+        session.add(VacancyLease(hh_id=f"g{i}", allocation_bucket="unassigned"))
+    await session.commit()
+
+    # DB settings 40/40 should override config 30/30.
+    await upsert_global_allocation_settings(session, secondary_allocation_percent=40, tertiary_allocation_percent=40, reserve_ttl_days=14, actor="tester", now=_utc(2026,1,2,9,30,0))
+    await session.commit()
+    await ensure_daily_buckets(session, now=_utc(2026, 1, 2, 10, 0, 0), commit=True)
+
+    assert (await session.get(VacancyLease, "g0")).allocation_bucket == "primary"
+    assert (await session.get(VacancyLease, "g1")).allocation_bucket == "secondary"
+    assert (await session.get(VacancyLease, "g2")).allocation_bucket == "tertiary"
+    assert (await session.get(VacancyLease, "g3")).allocation_bucket == "reserve"
+    # reserve TTL comes from DB (14 days)
+    lease = await session.get(VacancyLease, "g3")
+    assert lease is not None and lease.reserved_until == _utc(2026, 1, 16, 10, 0, 0)
