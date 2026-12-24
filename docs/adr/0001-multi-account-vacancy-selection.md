@@ -143,3 +143,10 @@
 - Если у primary нет `AccountDailyState` на день, identity primary-slice использует fallback `10**9` (не сужать slice искусственно), но `primary_ok` остаётся false до появления валидного состояния — поэтому slice считается открытым для других аккаунтов. Это осознанный компромисс; при появлении состояния применяется реальный лимит.
 - История для #14: текущая реализация очищает вчерашние non-reserve buckets и возвращает истёкший reserve в `unassigned`; по `vacancy_lease` нельзя восстановить метрики за 2 недели. Нужен audit/log в #13/#14.
 - TTL-loop (follow-up #33): при истечении `reserved_until` reserve освобождается в `unassigned` с `bucket_date_msk=today_msk` и `reserved_until=NULL`; эта запись считается assigned-today marker, поэтому тот же проход `ensure_daily_buckets` не назначает её снова в reserve. Вакансия остаётся claimable как unassigned в этот день и распределяется нормально на следующий день/проход.
+
+
+## Follow-up #38 (debt #11)
+
+- **Отсутствие lease-row для `apply_confirmed_success`**: в нормальной работе недостижимо (миграция 0010 backfill-ит `vacancy_lease` для всех вакансий, `VacancyRepository` создаёт lease-row при вставке вакансии, выборка/claim работает только через существующий lease). Допустимый случай — только битые/ручные данные.
+- **Политика recovery**: `apply_confirmed_success()` при отсутствии lease-row создаёт `vacancy_lease` (bucket=unassigned) с `confirmed_success_count = max(legacy used_count, 0) + 1`, выставляет `next_attempt_at = now + 72h`, снимает claim-поля и синхронизирует legacy `Vacancy.used_count` в это же значение. Это сохраняет монотонность при старом fallback-инкременте `used_count` и возвращает source of truth в `vacancy_lease`.
+- **AV cooldown без AV-строки**: в worker-пути AV-строка могла отсутствовать до `mark_responded()`, из-за чего per-account `AccountVacancy.cooldown_until` не записывался (глобальный `lease.next_attempt_at` и terminal responded уже блокировали повторный выбор). Код создаёт минимальную AV-строку с `cooldown_until`; `mark_responded()` позже заполняет status/date/responded. Изменение не меняет claim-логику, лимиты, 72h/24h правила и инварианты #11/#12.
