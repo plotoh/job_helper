@@ -6,12 +6,11 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import select as sa_select
 from sqlalchemy import update as sa_update
 
 from app.config import settings
 from app.db import AsyncSessionLocal
-from app.db.models import Account, AccountVacancy, Vacancy
+from app.db.models import Account, Vacancy
 from app.db.repositories.account_repo import AccountRepository
 from app.db.repositories.account_state_repo import (
     AccountStateRepository,
@@ -53,11 +52,13 @@ from app.vacancy_claim import (
     apply_failure_cooldown,
     claim_lease_minutes,
     claim_specific_vacancy,
+    ensure_account_vacancy_cooldown,
     failure_cooldown_until,
     heartbeat_claim,
     is_attempt_fact_status,
     record_attempt,
     release_claim,
+    success_followup_cooldown_until,
 )
 
 logger = logging.getLogger(__name__)
@@ -896,6 +897,15 @@ class AccountWorker:
                 applied = await apply_confirmed_success(s3, hh_id=v_id, now=now_utc, commit=False)
                 if not applied:
                     await vacancy_repo.increment_used_count(v_id, commit=False)
+                # Persist per-account success cooldown (#38 debt #11); mark_responded updates status/date later.
+                await ensure_account_vacancy_cooldown(
+                    s3,
+                    account_id=self.account_id,
+                    hh_id=v_id,
+                    now=now_utc,
+                    cooldown_until=success_followup_cooldown_until(now_utc),
+                    commit=False,
+                )
             if effects.increment_done:
                 new_done = await state_repo.increment_done(
                     self.account_id, today, commit=False
@@ -903,15 +913,14 @@ class AccountWorker:
 
             if status_value in {ResponseStatus.FAILED.value, ResponseStatus.ALREADY_RESPONDED.value}:
                 await apply_failure_cooldown(s3, hh_id=v_id, now=now_utc, commit=False)
-                av_res = await s3.execute(
-                    sa_select(AccountVacancy).where(
-                        AccountVacancy.account_id == self.account_id,
-                        AccountVacancy.hh_id == v_id,
-                    )
+                await ensure_account_vacancy_cooldown(
+                    s3,
+                    account_id=self.account_id,
+                    hh_id=v_id,
+                    now=now_utc,
+                    cooldown_until=failure_cooldown_until(now_utc),
+                    commit=False,
                 )
-                av = av_res.scalar_one_or_none()
-                if isinstance(av, AccountVacancy):
-                    av.cooldown_until = failure_cooldown_until(now_utc)
             if effects.error_type is not None:
                 err_row = await error_repo.add(
                     self.account_id, v_id,

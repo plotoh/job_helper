@@ -5,6 +5,7 @@ from typing import Any, Optional
 
 from sqlalchemy import and_, case, not_, or_, select, text, update
 from sqlalchemy import select as sa_select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -782,6 +783,41 @@ def is_attempt_fact_status(status: str | None) -> bool:
     return status in ATTEMPT_FACT_STATUSES
 
 
+async def ensure_account_vacancy_cooldown(
+    session: AsyncSession,
+    *,
+    account_id: int,
+    hh_id: str,
+    now: datetime,
+    cooldown_until: datetime,
+    commit: bool = False,
+) -> None:
+    """Create or update AccountVacancy.cooldown_until when AV row may be absent (#38 debt #11).
+
+    mark_responded() may run later in the same transaction and will update status/date fields.
+    """
+    av = (
+        await session.execute(
+            select(AccountVacancy).where(
+                AccountVacancy.account_id == account_id,
+                AccountVacancy.hh_id == hh_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if isinstance(av, AccountVacancy):
+        av.cooldown_until = cooldown_until
+    else:
+        # Minimal row; mark_responded() fills responded/status/response_date later.
+        session.add(AccountVacancy(
+            account_id=account_id,
+            hh_id=hh_id,
+            cooldown_until=cooldown_until,
+        ))
+        await session.flush()
+    if commit:
+        await session.commit()
+
+
 async def release_claim(
     session: AsyncSession,
     *,
@@ -867,7 +903,42 @@ async def apply_confirmed_success(
     )
     result = await session.execute(stmt)
     new_count = result.scalar_one_or_none()
-    if not isinstance(new_count, int):
+    if new_count is None:
+        # Broken/legacy data: lease-row missing. Recover by creating it so
+        # confirmed_success_count remains the source of truth (#38 debt #11).
+        # Keep monotonicity with legacy used_count if a prior fallback incremented it.
+        vac_row = await session.execute(select(Vacancy.used_count).where(Vacancy.hh_id == hh_id))
+        vac_used = vac_row.scalar_one_or_none()
+        if vac_used is None:
+            if commit:
+                await session.commit()
+            return False
+        recovered_count = max(0, int(vac_used or 0)) + 1
+        inserted = False
+        try:
+            async with session.begin_nested():
+                session.add(VacancyLease(
+                    hh_id=hh_id,
+                    allocation_bucket=BUCKET_UNASSIGNED,
+                    confirmed_success_count=recovered_count,
+                    next_attempt_at=next_attempt,
+                ))
+                await session.flush()
+                inserted = True
+        except IntegrityError:
+            inserted = False
+        if not inserted:
+            # Race: row appeared between UPDATE and INSERT; retry UPDATE.
+            result = await session.execute(stmt)
+            new_count = result.scalar_one_or_none()
+            if not isinstance(new_count, int):
+                if commit:
+                    await session.commit()
+                return False
+        else:
+            new_count = recovered_count
+    elif not isinstance(new_count, int):
+        # Unexpected mock/driver shape: preserve legacy safe behavior (no crash).
         if commit:
             await session.commit()
         return False

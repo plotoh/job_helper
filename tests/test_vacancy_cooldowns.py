@@ -1,6 +1,7 @@
 ﻿from datetime import date, datetime
 
 import pytest
+from sqlalchemy import select
 
 from app.db.models import Account, AccountDailyState, AccountVacancy, Vacancy, VacancyLease
 from app.manual_review import apply_manual_returned
@@ -342,3 +343,95 @@ async def test_manual_review_flag_blocks_selection_for_all_accounts(session, mon
     c2 = list((await session.execute(_eligible_vacancy_ids_stmt(account_id=2, now_utc=_utc(2026,1,2,12,0,0)))).scalars().all())
     assert "v1" not in c1
     assert "v1" not in c2
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_apply_confirmed_success_without_lease_row_creates_lease_and_syncs_used_count(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.MAX_USES_PER_VACANCY", 3)
+    monkeypatch.setattr("app.vacancy_claim.settings.SUCCESS_FOLLOWUP_COOLDOWN_HOURS", 72)
+    session.add(Account(id=1, tg_username="primary", resume_id="r1", is_enabled=True))
+    session.add(Vacancy(
+        hh_id="v1",
+        title="V1",
+        url="https://hh.ru/vacancy/v1",
+        score=10,
+        is_actual=True,
+        used_count=0,
+        created_at=_utc(2026, 1, 2, 9, 0, 0),
+    ))
+    await session.commit()
+    session.expire_all()
+
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    applied = await apply_confirmed_success(session, hh_id="v1", now=now, commit=True)
+    assert applied is True
+    session.expire_all()
+
+    lease = await session.get(VacancyLease, "v1")
+    vac = await session.get(Vacancy, "v1")
+    assert lease is not None
+    assert vac is not None
+    assert lease.confirmed_success_count == 1
+    assert lease.next_attempt_at == _utc(2026, 1, 5, 10, 0, 0)
+    assert vac.used_count == 1
+    assert vac.is_actual is True
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_apply_confirmed_success_without_lease_row_preserves_legacy_used_count(session, monkeypatch):
+    monkeypatch.setattr("app.vacancy_claim.settings.MAX_USES_PER_VACANCY", 3)
+    monkeypatch.setattr("app.vacancy_claim.settings.SUCCESS_FOLLOWUP_COOLDOWN_HOURS", 72)
+    session.add(Vacancy(
+        hh_id="v1",
+        title="V1",
+        url="https://hh.ru/vacancy/v1",
+        score=10,
+        is_actual=True,
+        used_count=2,  # legacy fallback increments happened before lease row existed
+        created_at=_utc(2026, 1, 2, 9, 0, 0),
+    ))
+    await session.commit()
+    session.expire_all()
+
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    applied = await apply_confirmed_success(session, hh_id="v1", now=now, commit=True)
+    assert applied is True
+    session.expire_all()
+
+    lease = await session.get(VacancyLease, "v1")
+    vac = await session.get(Vacancy, "v1")
+    assert lease is not None
+    assert vac is not None
+    assert lease.confirmed_success_count == 3
+    assert vac.used_count == 3
+    assert vac.is_actual is False  # reached MAX_USES_PER_VACANCY
+    assert lease.next_attempt_at == _utc(2026, 1, 5, 10, 0, 0)
+
+
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_ensure_account_vacancy_cooldown_creates_missing_av_row(session):
+    from app.vacancy_claim import ensure_account_vacancy_cooldown
+
+    session.add(Account(id=1, tg_username="primary", resume_id="r1", is_enabled=True))
+    session.add(Vacancy(hh_id="v1", title="V1", url="https://hh.ru/vacancy/v1", score=1, is_actual=True, used_count=0, created_at=_utc(2026, 1, 2, 9, 0, 0)))
+    await session.commit()
+    session.expire_all()
+
+    now = _utc(2026, 1, 2, 10, 0, 0)
+    until = _utc(2026, 1, 3, 10, 0, 0)
+    await ensure_account_vacancy_cooldown(session, account_id=1, hh_id="v1", now=now, cooldown_until=until, commit=True)
+    session.expire_all()
+
+    av = (await session.execute(select(AccountVacancy).where(AccountVacancy.account_id == 1, AccountVacancy.hh_id == "v1"))).scalar_one()
+    assert av.cooldown_until == until
+
+    # existing row: updates cooldown, does not create duplicate
+    later = _utc(2026, 1, 4, 10, 0, 0)
+    await ensure_account_vacancy_cooldown(session, account_id=1, hh_id="v1", now=now, cooldown_until=later, commit=True)
+    session.expire_all()
+    rows = (await session.execute(select(AccountVacancy).where(AccountVacancy.account_id == 1, AccountVacancy.hh_id == "v1"))).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].cooldown_until == later
+
