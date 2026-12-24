@@ -5,25 +5,31 @@
 Скрипт повторяет ключевой путь worker-а (_do_response outcome path):
 - берет контекст аккаунта (cookies/proxy/resume/profile/fingerprint) как worker;
 - выполняет реальный HHResponseService.respond_to_vacancy();
-- прогоняет те же ветки классификации результата (outcome_effects, is_attempt_fact_status,
-  cooldown calculators, terminal/success/non-attempt semantics);
+- прогоняет те же ветки классификации результата:
+  - transient/exception ветка отдельно (как _handle_transient_failure),
+  - normal outcome ветка (outcome_effects, is_attempt_fact_status, cooldown calculators);
 - печатает все статусы и "would-do" действия воркера в консоль.
 
 ВАЖНО: dry-run — никаких записей в БД не делается (нет mark_responded/record_attempt/
-apply_* /increment_done/insert error). Браузерный профиль на диске может создаваться так же,
-как в BrowserManager (не DB side effect).
+apply_* /increment_done/insert error/commit). Читаются только read-only данные из БД.
+Браузерный профиль на диске может создаваться так же, как в BrowserManager (не DB side effect).
 
 Опции запуска (CLI):
   --account-id ID          (обязательно) tg_id аккаунта из БД
   --url URL                URL вакансии (https://hh.ru/vacancy/...)
   --hh-id ID               HH ID вакансии (альтернатива --url)
   --gui                    показать браузер (не headless)
-  --headless               запустить headless (по умолчанию)
+  --headless               запустить headless (явно; по умолчанию и так headless)
   --no-proxy               отключить proxy аккаунта/глобальный proxy
+  --allow-disabled         разрешить запуск для отключённого аккаунта (по умолчанию ошибка)
   --message TEXT           отправить готовый текст вместо шаблона
   --template PATH          путь к шаблону сообщения (по умолчанию MESSAGE_TEMPLATE_FILE)
   --vacancy-name NAME      имя вакансии для подстановки в шаблон
   --help                   показать help
+
+Примечания по CLI:
+  - --gui и --headless взаимоисключающие.
+  - --url и --hh-id взаимоисключающие (нужно указать ровно один).
 
 Примеры:
   python -m scripts.test_respond --account-id 123456789 --url "https://hh.ru/vacancy/136005918" --gui
@@ -44,7 +50,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 # Ensure project root is importable when run as script.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -53,17 +59,26 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.config import settings  # noqa: E402
 from app.db import AsyncSessionLocal  # noqa: E402
-from app.db.models import Account, AccountVacancy, Vacancy, VacancyLease  # noqa: E402
+from app.db.models import (  # noqa: E402
+    Account,
+    AccountDailyState,
+    AccountVacancy,
+    ResponseError,
+    Vacancy,
+    VacancyLease,
+)
 from app.hh_client.browser_manager import BrowserManager  # noqa: E402
 from app.hh_client.hh_response import HHResponseService  # noqa: E402
 from app.hh_client.message_generator import generate_message  # noqa: E402
 from app.hh_client.response_status import (  # noqa: E402
+    PENDING_STATUS,
     SUCCESS_STATUSES,
     TERMINAL_STATUSES,
     ResponseStatus,
 )
 from app.scheduler.response_outcome import outcome_effects  # noqa: E402
 from app.utils.proxy_utils import build_proxy_dict  # noqa: E402
+from app.utils.time_utils import msk_today  # noqa: E402
 from app.vacancy_claim import (  # noqa: E402
     failure_cooldown_until,
     is_attempt_fact_status,
@@ -103,9 +118,11 @@ def parse_args() -> argparse.Namespace:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--url", help="Vacancy URL (https://hh.ru/vacancy/<id>)")
     target.add_argument("--hh-id", help="Vacancy hh_id")
-    parser.add_argument("--gui", action="store_true", help="Run browser with GUI")
-    parser.add_argument("--headless", action="store_true", help="Force headless mode")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--gui", action="store_true", help="Run browser with GUI")
+    mode.add_argument("--headless", action="store_true", help="Force headless mode (default)")
     parser.add_argument("--no-proxy", action="store_true", help="Disable account/global proxy")
+    parser.add_argument("--allow-disabled", action="store_true", help="Allow disabled account (default: error)")
     parser.add_argument("--message", default=None, help="Explicit message text (skip template rendering)")
     parser.add_argument("--template", default=None, help="Path to message template file")
     parser.add_argument("--vacancy-name", default=None, help="Override vacancy name for template")
@@ -129,13 +146,19 @@ def _validate_url(url: str) -> str:
 
 
 def _normalize_tg_username(value: Optional[str]) -> str:
-    tg = (value or settings.TG_USERNAME or "").strip()
+    """Normalize account tg_username like worker (_do_response).
+
+    Worker reference: app/scheduler/account_worker.py:803-806
+    (uses account.tg_username or settings.TG_USERNAME; we intentionally do NOT
+    fallback to settings in account-aware mode, see load_account_context).
+    """
+    tg = (value or "").strip()
     if tg and not tg.startswith("@"):
         tg = f"@{tg}"
     return tg
 
 
-async def load_account_context(account_id: int, *, no_proxy: bool) -> AccountContext:
+async def load_account_context(account_id: int, *, no_proxy: bool, allow_disabled: bool) -> AccountContext:
     """Read-only account load + worker-like browser context inputs."""
     async with AsyncSessionLocal() as session:
         account = (
@@ -143,22 +166,33 @@ async def load_account_context(account_id: int, *, no_proxy: bool) -> AccountCon
         ).scalar_one_or_none()
     if account is None:
         raise RuntimeError(f"Account {account_id} not found in DB")
-    if not account.is_enabled:
-        logger.warning("Account %s is disabled in DB; continuing because this is a manual dry-run test", account_id)
+    if not account.is_enabled and not allow_disabled:
+        raise RuntimeError(
+            f"Account {account_id} is disabled (is_enabled=False). "
+            "Use --allow-disabled only if you intentionally want a manual dry-run."
+        )
+    if not account.resume_id:
+        raise RuntimeError(f"Account {account_id} has empty resume_id; cannot run response test")
 
-    tg_username = _normalize_tg_username(account.tg_username)
     cookie_name = (account.tg_username or "").lstrip("@").strip()
     if not cookie_name:
-        raise RuntimeError(f"Account {account_id} has empty tg_username; cannot resolve cookies file")
-    cookie_file = Path(settings.COOKIES_DIR) / f"{cookie_name}.txt"
+        raise RuntimeError(
+            f"Account {account_id} has empty tg_username; cannot resolve cookies file. "
+            "Account-aware mode does not fallback to settings.TG_USERNAME."
+        )
+
+    # Cookie path convention matches worker:
+    # app/scheduler/worker.py:196-198, 223-225 -> COOKIES_DIR / f"{acc.tg_username}.txt"
+    cookie_file = Path(settings.COOKIES_DIR) / f"{account.tg_username}.txt"
     if not cookie_file.exists():
         raise RuntimeError(f"Cookies file not found: {cookie_file}")
 
     # Same proxy source as worker: per-account proxy or global fallback via build_proxy_dict().
+    # Worker reference: app/scheduler/worker.py:231-239.
     proxy = None if no_proxy else build_proxy_dict(account)
 
     # Same fingerprint inputs as worker, but NO DB write (dry-run).
-    # Worker reference: app/scheduler/worker.py Worker._prepare_account_profile().
+    # Worker reference: app/scheduler/worker.py:128-176 (_prepare_account_profile).
     profile_key = f"account-{account.id}"
     browser_manager = BrowserManager(headless=True)
     fingerprint, refrozen = browser_manager.resolve_profile_fingerprint(
@@ -168,6 +202,7 @@ async def load_account_context(account_id: int, *, no_proxy: bool) -> AccountCon
         stored_fingerprint=account.profile_fingerprint,
     )
 
+    tg_username = _normalize_tg_username(account.tg_username)
     return AccountContext(
         account=account,
         cookie_file=cookie_file,
@@ -209,7 +244,10 @@ async def resolve_target(*, url: Optional[str], hh_id: Optional[str], vacancy_na
 
 
 def build_message(*, template_path: Optional[str], explicit_message: Optional[str], vacancy_name: str, tg_username: str) -> str:
-    """Build message like worker: generate_message(template, context)."""
+    """Build message like worker: generate_message(template, context).
+
+    Worker reference: app/scheduler/account_worker.py:803-808.
+    """
     if explicit_message:
         logger.info("Using explicit --message (template rendering skipped)")
         return explicit_message
@@ -226,6 +264,7 @@ def build_message(*, template_path: Optional[str], explicit_message: Optional[st
 
 async def read_only_preflight(account_id: int, hh_id: str) -> dict[str, Any]:
     """Read-only DB snapshot for dry-run explanation (no writes)."""
+    today = msk_today()
     async with AsyncSessionLocal() as session:
         lease = (
             await session.execute(select(VacancyLease).where(VacancyLease.hh_id == hh_id))
@@ -238,7 +277,35 @@ async def read_only_preflight(account_id: int, hh_id: str) -> dict[str, Any]:
                 )
             )
         ).scalar_one_or_none()
+        daily = (
+            await session.execute(
+                select(AccountDailyState).where(
+                    AccountDailyState.account_id == account_id,
+                    AccountDailyState.date == today,
+                )
+            )
+        ).scalar_one_or_none()
+        error_count = (
+            await session.execute(
+                select(func.count()).select_from(ResponseError).where(
+                    ResponseError.account_id == account_id,
+                    ResponseError.vacancy_id == hh_id,
+                )
+            )
+        ).scalar_one()
+
     return {
+        "today_msk": str(today),
+        "daily_state": None
+        if daily is None
+        else {
+            "daily_limit": daily.daily_limit,
+            "done_count": daily.done_count,
+            "remaining": (None if daily.daily_limit is None else max(0, int(daily.daily_limit) - int(daily.done_count or 0))),
+            "status": daily.status,
+            "pause_until": _fmt_dt(daily.pause_until),
+            "manual_override": bool(getattr(daily, "manual_override", False)),
+        },
         "lease_exists": lease is not None,
         "lease": None
         if lease is None
@@ -262,6 +329,7 @@ async def read_only_preflight(account_id: int, hh_id: str) -> dict[str, Any]:
             "cooldown_until": _fmt_dt(av.cooldown_until),
             "manual_confirmed": av.manual_confirmed,
         },
+        "response_error_count_for_account_vacancy": int(error_count or 0),
     }
 
 
@@ -278,25 +346,113 @@ def print_known_statuses() -> None:
     logger.info("Known ResponseStatus values (%s): %s", len(list(ResponseStatus)), [s.value for s in ResponseStatus])
 
 
-def _status_from_result(result: Any) -> tuple[Optional[ResponseStatus], str]:
-    """Extract normalized status and raw status string from ResponseResult."""
+def _status_from_result(result: Any) -> tuple[Optional[ResponseStatus], str, Optional[str]]:
+    """Extract normalized status, raw status, and mismatch warning."""
     raw = getattr(result, "raw_status", None)
     status = getattr(result, "status", None)
     if isinstance(status, ResponseStatus):
         status_value = status.value
     else:
         status_value = str(status)
-    if raw is None:
-        raw = status_value
-    return (status if isinstance(status, ResponseStatus) else None), str(raw)
+    raw_status = status_value if raw is None else str(raw)
+    warning = None
+    if raw is not None and str(raw) != status_value:
+        warning = f"raw_status != normalized status: raw={raw!r} normalized={status_value!r}"
+    if status_value not in {s.value for s in ResponseStatus}:
+        warning = (warning + "; " if warning else "") + f"status not in ResponseStatus enum: {status_value!r}"
+    return (status if isinstance(status, ResponseStatus) else None), raw_status, warning
+def simulate_transient_outcome(
+    *,
+    account_id: int,
+    hh_id: str,
+    result: Any,
+    now_utc: datetime,
+    previous_error_count: int,
+    source: str,
+) -> dict[str, Any]:
+    """Mirror worker transient/exception handling (dry-run, no DB writes).
 
-
-def simulate_worker_outcome(*, account_id: int, hh_id: str, result: Any, now_utc: datetime) -> dict[str, Any]:
-    """Mirror AccountWorker._do_response outcome decisions without DB writes.
-
-    Reference: app/scheduler/account_worker.py lines ~812-970.
+    Worker references:
+    - app/scheduler/account_worker.py:828-857 (exception + transient branches in _do_response)
+    - app/scheduler/account_worker.py:493-567 (_handle_transient_failure)
+    - app/scheduler/account_worker.py:569-605 (_stop_for_auth_review decision)
     """
-    status_enum, raw_status = _status_from_result(result)
+    status_enum, raw_status, mismatch_warning = _status_from_result(result)
+    status_value = status_enum.value if status_enum is not None else str(getattr(result, "status", "unknown"))
+    known = status_value in {s.value for s in ResponseStatus}
+    error_type = getattr(result, "error_type", None) or "exception"
+    details = getattr(result, "details", "") or ""
+
+    # Mirror _handle_transient_failure decision.
+    max_attempts = 2 if error_type == "auth_unknown" else int(settings.MAX_RESPONSE_ATTEMPTS)
+    attempts_after = int(previous_error_count) + 1
+    exhausted = attempts_after >= max_attempts
+    if error_type == "auth_unknown":
+        retry_status = PENDING_STATUS
+    elif not exhausted:
+        retry_status = PENDING_STATUS
+    else:
+        retry_status = ResponseStatus.FAILED.value
+
+    would_do = [
+        f"TRANSIENT PATH ({source}): worker does NOT run normal outcome_effects/apply_success/apply_failure cooldown path; it returns early after _handle_transient_failure().",
+        "TRANSIENT: response_error_repo.add(error_type, details) (dry-run: not called)",
+        f"TRANSIENT: count previous errors for same (account,vacancy,error_type) = {previous_error_count}; attempts_after_this = {attempts_after}/{max_attempts}; exhausted={exhausted}",
+        f"TRANSIENT: mark_responded(status={retry_status!r}) (dry-run: not called)",
+    ]
+    if is_attempt_fact_status(retry_status):
+        would_do.append("TRANSIENT: record_attempt() because retry_status is attempt-fact (FAILED) (dry-run: not called)")
+    else:
+        would_do.append("TRANSIENT: release_claim() because retry_status is pending/non-attempt (dry-run: not called)")
+    would_do.append("TRANSIENT: commit() (dry-run: not called)")
+    would_do.append("TRANSIENT: log response with retry_status/details (dry-run: not called)")
+
+    if source == "result.transient":
+        if error_type == "auth_unknown":
+            would_do.append("TRANSIENT: auth_failures += 1 (in-memory worker state)")
+            would_do.append("TRANSIENT: if exhausted or auth_failures >= 3 -> _stop_for_auth_review() (pause account, manual override reset) (dry-run: not called)")
+        else:
+            would_do.append("TRANSIENT: no auth pause branch (only auth_unknown branch in worker)")
+    else:
+        would_do.append("EXCEPTION: worker catches exception, calls _handle_transient_failure(error_type='exception') and returns (no auth_unknown pause branch)")
+
+    return {
+        "account_id": account_id,
+        "hh_id": hh_id,
+        "branch": "transient_exception",
+        "transient_source": source,
+        "status": status_value,
+        "status_is_known_enum": known,
+        "status_in_success_statuses": status_value in SUCCESS_STATUSES,
+        "status_in_terminal_statuses": status_value in TERMINAL_STATUSES,
+        "raw_status": raw_status,
+        "raw_status_warning": mismatch_warning,
+        "transient": True,
+        "error_type": error_type,
+        "details": details,
+        "screenshot": getattr(result, "screenshot", None),
+        "artifacts": getattr(result, "artifacts", None),
+        "is_attempt_fact_status": False,
+        "outcome_effects": None,
+        "cooldowns_would_be": {},
+        "transient_decision": {
+            "previous_error_count_read_only": previous_error_count,
+            "max_attempts": max_attempts,
+            "attempts_after_this": attempts_after,
+            "exhausted": exhausted,
+            "retry_status": retry_status,
+            "retry_status_is_attempt_fact": is_attempt_fact_status(retry_status),
+        },
+        "worker_would_do": would_do,
+    }
+
+
+def simulate_normal_outcome(*, account_id: int, hh_id: str, result: Any, now_utc: datetime) -> dict[str, Any]:
+    """Mirror AccountWorker._do_response normal (non-transient) outcome decisions without DB writes.
+
+    Worker reference: app/scheduler/account_worker.py:858-976 (normal path after transient return).
+    """
+    status_enum, raw_status, mismatch_warning = _status_from_result(result)
     status_value = status_enum.value if status_enum is not None else str(getattr(result, "status", "unknown"))
     known = status_value in {s.value for s in ResponseStatus}
 
@@ -306,6 +462,14 @@ def simulate_worker_outcome(*, account_id: int, hh_id: str, result: Any, now_utc
     would_do: list[str] = []
     # Worker pre-step (before real response) in _do_response.
     would_do.append("BEFORE APPLY (worker): claim_specific_vacancy(commit=False) + mark_responded(status='pending', commit=True)")
+    would_do.append("BEFORE APPLY (worker): heartbeat_claim() loop while response is in progress")
+    would_do.append("NORMAL PATH: result.transient is false -> worker continues to outcome handling")
+    if status_value != ResponseStatus.AUTH_REQUIRED.value:
+        would_do.append("NORMAL PATH: auth_failures = 0 (in-memory worker state; no DB write)")
+    else:
+        would_do.append("NORMAL PATH: status is auth_required -> auth_failures is NOT reset here")
+    if mismatch_warning:
+        would_do.append(f"WARNING: {mismatch_warning}")
     would_do.append(
         f"CLAIM/AUDIT: {'record_attempt()' if is_attempt else 'release_claim()'} (dry-run: not called)"
     )
@@ -338,11 +502,14 @@ def simulate_worker_outcome(*, account_id: int, hh_id: str, result: Any, now_utc
     return {
         "account_id": account_id,
         "hh_id": hh_id,
+        "branch": "normal_outcome",
+        "transient_source": None,
         "status": status_value,
         "status_is_known_enum": known,
         "status_in_success_statuses": status_value in SUCCESS_STATUSES,
         "status_in_terminal_statuses": status_value in TERMINAL_STATUSES,
         "raw_status": raw_status,
+        "raw_status_warning": mismatch_warning,
         "transient": bool(getattr(result, "transient", False)),
         "error_type": getattr(result, "error_type", None),
         "details": getattr(result, "details", ""),
@@ -353,7 +520,6 @@ def simulate_worker_outcome(*, account_id: int, hh_id: str, result: Any, now_utc
         "cooldowns_would_be": cooldowns,
         "worker_would_do": would_do,
     }
-
 
 def print_report(*, account_ctx: AccountContext, target: TargetVacancy, message: str, preflight: dict[str, Any], result: Any, plan: dict[str, Any]) -> None:
     """Print a full console report. This is the main artifact of the dry-run test."""
@@ -397,11 +563,14 @@ def print_report(*, account_ctx: AccountContext, target: TargetVacancy, message:
     print("WORKER OUTCOME SIMULATION (no DB writes)")
     print(sep)
     for k in [
+        "branch",
+        "transient_source",
         "status",
         "status_is_known_enum",
         "status_in_success_statuses",
         "status_in_terminal_statuses",
         "raw_status",
+        "raw_status_warning",
         "transient",
         "error_type",
         "is_attempt_fact_status",
@@ -410,11 +579,26 @@ def print_report(*, account_ctx: AccountContext, target: TargetVacancy, message:
     print("details:")
     print(plan.get("details") or "")
     print("outcome_effects:")
-    for k, v in (plan.get("outcome_effects") or {}).items():
-        print(f"  - {k}: {v}")
+    outcome = plan.get("outcome_effects")
+    if outcome is None:
+        print("  - <none: transient/exception branch; worker returns early>")
+    else:
+        for k, v in outcome.items():
+            print(f"  - {k}: {v}")
+    print("transient_decision:")
+    transient_decision = plan.get("transient_decision")
+    if transient_decision is None:
+        print("  - <none: normal outcome branch>")
+    else:
+        for k, v in transient_decision.items():
+            print(f"  - {k}: {v}")
     print("cooldowns_would_be:")
-    for k, v in (plan.get("cooldowns_would_be") or {}).items():
-        print(f"  - {k}: {v}")
+    cooldowns = plan.get("cooldowns_would_be") or {}
+    if not cooldowns:
+        print("  - <none>")
+    else:
+        for k, v in cooldowns.items():
+            print(f"  - {k}: {v}")
     print("worker_would_do:")
     for item in plan.get("worker_would_do") or []:
         print(f"  - {item}")
@@ -425,11 +609,30 @@ def print_report(*, account_ctx: AccountContext, target: TargetVacancy, message:
     print(sep)
 
 
+async def _read_only_transient_error_count(account_id: int, hh_id: str, error_type: str) -> int:
+    """Read-only count used to explain _handle_transient_failure retry decision."""
+    async with AsyncSessionLocal() as session:
+        count = (
+            await session.execute(
+                select(func.count()).select_from(ResponseError).where(
+                    ResponseError.account_id == account_id,
+                    ResponseError.vacancy_id == hh_id,
+                    ResponseError.error_type == error_type,
+                )
+            )
+        ).scalar_one()
+    return int(count or 0)
+
+
 async def run(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(name)s - %(message)s")
     print_known_statuses()
 
-    account_ctx = await load_account_context(args.account_id, no_proxy=args.no_proxy)
+    account_ctx = await load_account_context(
+        args.account_id,
+        no_proxy=args.no_proxy,
+        allow_disabled=args.allow_disabled,
+    )
     target = await resolve_target(url=args.url, hh_id=args.hh_id, vacancy_name=args.vacancy_name)
     message = build_message(
         template_path=args.template,
@@ -445,6 +648,7 @@ async def run(args: argparse.Namespace) -> int:
 
     browser_manager = BrowserManager(headless=headless)
     result: Any = None
+    exception_source: Optional[str] = None
     try:
         await browser_manager.start()
         # Same context shape as worker (profile_key/fingerprint/proxy/cookies). No DB writes.
@@ -465,13 +669,15 @@ async def run(args: argparse.Namespace) -> int:
                 context=context,
             )
         except Exception as e:
-            # Mirror worker exception -> transient failure handling decision (dry-run only).
+            # Mirror worker exception path: _handle_transient_failure(error_type='exception') then return.
+            # Worker reference: app/scheduler/account_worker.py:828-839.
             logger.exception("Exception during respond_to_vacancy (worker would treat as transient failure)")
+            exception_source = "exception"
             result = type(
                 "SyntheticResult",
                 (),
                 {
-                    "status": ResponseStatus.FAILED,
+                    "status": ResponseStatus.FAILED,  # placeholder; worker does not use normal outcome path here
                     "raw_status": "exception",
                     "error_type": "exception",
                     "details": str(e),
@@ -484,7 +690,31 @@ async def run(args: argparse.Namespace) -> int:
         await browser_manager.stop()
 
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-    plan = simulate_worker_outcome(account_id=account_ctx.account.id, hh_id=target.hh_id, result=result, now_utc=now_utc)
+    if bool(getattr(result, "transient", False)):
+        source = exception_source or "result.transient"
+        error_type = getattr(result, "error_type", None) or "exception"
+        previous_error_count = await _read_only_transient_error_count(account_ctx.account.id, target.hh_id, str(error_type))
+        plan = simulate_transient_outcome(
+            account_id=account_ctx.account.id,
+            hh_id=target.hh_id,
+            result=result,
+            now_utc=now_utc,
+            previous_error_count=previous_error_count,
+            source=source,
+        )
+    else:
+        plan = simulate_normal_outcome(
+            account_id=account_ctx.account.id,
+            hh_id=target.hh_id,
+            result=result,
+            now_utc=now_utc,
+        )
+
+    # Explicit warning for raw_status mismatch / unknown status.
+    if plan.get("raw_status_warning"):
+        logger.warning("%s", plan["raw_status_warning"])
+        print(f"WARNING: {plan['raw_status_warning']}")
+
     print_report(account_ctx=account_ctx, target=target, message=message, preflight=preflight, result=result, plan=plan)
 
     # Explicit non-zero on unknown status contract to make manual test noticeable.
