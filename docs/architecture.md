@@ -21,7 +21,7 @@
   -> reload account/settings; проверить browser/context/auth pause/work window/pauses
   -> ensure_daily_state(..., status='active') для сегодня (MSK)
   -> claim_specific_vacancy(session, account_id, now_utc, commit=True)
-       1. ensure_daily_buckets(now): release_expired_reserve() + release stale non-reserve buckets прошлых MSK-дней
+       1. ensure_daily_buckets(now): advisory lock на MSK-день (PG, #31) + release_expired_reserve() + release stale non-reserve buckets прошлых MSK-дней
        2. построить global pool (actual, used_count < MAX_USES_PER_VACANCY, есть lease,
           нет unconfirmed anywhere, нет manual_review, нет next_attempt_at>now,
           нет confirmed_success_count>=MAX_USES_PER_VACANCY, не заблокировано cooldown/terminal для текущего аккаунта)
@@ -92,14 +92,14 @@
 
 ## 5. ADR-индекс
 
-- `docs/adr/0001-*.md` — не найден в текущем дереве ADR (в репо присутствуют ADR-0002/0003). Исторический контекст issue #1/#9-#12 см. в issue/PR истории.
+- `docs/adr/0001-multi-account-vacancy-selection.md` — multi-account selection/claim/lease/cooldowns, source of truth по подтверждённым успехам, follow-up #38 (debt #11 recovery policy).
 - `docs/adr/0002-allocation-settings-audit-events.md` — настройки allocation, audit, allocation_events, границы ответственности (#13, pre-spec hardening).
 - `docs/adr/0003-allocation-metrics-alerts.md` — формулы метрик, approximation, алерты/cooldown/dedup, границы истории (#14).
 
 ## 6. Open tech debt / известные ограничения
 
-- **#31** — open tech debt (см. GitHub issue #31).
-- **Долг #11** — исторический follow-up debt (см. issue history / parent #1 контекст).
+- **#31** — закрыт (PR #42): `ensure_daily_buckets()` сериализуется per-MSK-day advisory lock на PostgreSQL; на SQLite остаётся no-op (single-writer).
+- **Долг #11 (#38)** — закрыт (PR #44): `apply_confirmed_success()` при битом/manual отсутствии lease-row восстанавливает `vacancy_lease` (`confirmed_success_count=max(legacy used_count,0)+1`, `next_attempt_at=now+72h`, mirror `Vacancy.used_count`); worker пишет per-account `AccountVacancy.cooldown_until` даже если AV-строки ещё нет до `mark_responded()`.
 - **Наблюдения аудита #14** (не code-fix в этом PR):
   - `alert_state` upsert не атомарный (`get+insert/update+flush`) — теоретическая гонка при нескольких воркерах; сейчас loop один.
   - Нет cleanup/retention для `alert_state` (не критично: 1 строка на alert_type).
